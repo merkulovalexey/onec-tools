@@ -1,0 +1,30 @@
+[package]
+name = "v8tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Разборка, сравнение и пересборка .cf/.cfe 1С:Предприятия без платформы"
+publish = false
+
+[lib]
+name = "v8tool"
+
+[[bin]]
+name = "v8tool"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+libz-sys = { version = "1", default-features = false, features = ["libc", "static"] }
+memmap2 = "0.9"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+similar = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+debug = 1
