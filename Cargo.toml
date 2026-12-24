@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.80"
 description = "Разборка, сравнение и пересборка .cf/.cfe 1С:Предприятия без платформы"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/merkulovalexey/onec-tools"
 authors = ["Авторы v8tool"]
 publish = false
 

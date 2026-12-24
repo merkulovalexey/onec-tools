@@ -318,7 +318,7 @@ fn patch(file: &Path, from: &Path, out: &Path, dry_run: bool) -> Result<bool> {
     if !src.is_empty() || !missing.is_empty() {
         src.keys().for_each(|p| eprintln!("+ {p}: нет в файле"));
         missing.iter().for_each(|p| eprintln!("- {p}: нет в исходниках"));
-        bail!("состав модулей отличается — нужна сборка платформой (onec-dev cf build)");
+        bail!("состав модулей отличается — нужна сборка платформой (Конфигуратор или ibcmd)");
     }
     println!("Заменено модулей: {}", changes.len());
     if !dry_run {
