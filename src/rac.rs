@@ -1,0 +1,211 @@
+//! Запрет сеансов и регламентных заданий серверной базы через утилиту `rac`.
+use crate::config::{OpenSessions, Sessions, Target};
+use anyhow::{bail, ensure, Context, Result};
+use chrono::{Duration as Span, Local};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+
+/// Запреты, которые v8tool меняет и возвращает.
+const KEYS: [&str; 7] = [
+    "sessions-deny",
+    "scheduled-jobs-deny",
+    "denied-from",
+    "denied-to",
+    "denied-message",
+    "denied-parameter",
+    "permission-code",
+];
+
+/// Прежние значения запретов. Хранятся в состоянии, чтобы вернуть их и после обрыва.
+pub type Access = BTreeMap<String, String>;
+
+pub struct Rac<'a> {
+    program: PathBuf,
+    sessions: &'a Sessions,
+    user: Option<&'a str>,
+    password: Option<String>,
+    cluster: String,
+    infobase: String,
+}
+
+type Record = BTreeMap<String, String>;
+
+impl<'a> Rac<'a> {
+    pub fn connect(program: Option<&Path>, target: &'a Target) -> Result<Option<Rac<'a>>> {
+        let Some(sessions) = &target.sessions else { return Ok(None) };
+        let mut rac = Rac {
+            program: program.context("не указан путь к rac: platform.rac или V8TOOL_RAC")?.to_path_buf(),
+            sessions,
+            user: target.user.as_deref(),
+            password: target.password(),
+            cluster: String::new(),
+            infobase: String::new(),
+        };
+        let base = target.connection.base.as_deref().unwrap_or_default();
+        // На одном ras бывает несколько кластеров: ищем тот, где есть наша база.
+        for c in records(&rac.run(&["cluster", "list"], &[])?) {
+            rac.cluster = c.get("cluster").cloned().context("rac: кластер без идентификатора")?;
+            let list = records(&rac.run(&["infobase", "summary", "list"], &rac.cluster_args())?);
+            let found = list
+                .iter()
+                .find(|r| r.get("name").is_some_and(|n| n.to_lowercase() == base.to_lowercase()));
+            if let Some(id) = found.and_then(|r| r.get("infobase")) {
+                rac.infobase = id.clone();
+                return Ok(Some(rac));
+            }
+        }
+        bail!("в кластере {} нет базы {base}", sessions.ras)
+    }
+
+    fn run(&self, words: &[&str], args: &[String]) -> Result<String> {
+        let o = Command::new(&self.program)
+            .arg(&self.sessions.ras)
+            .args(words)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("не запустить {}", self.program.display()))?;
+        let text = |b: &[u8]| crate::platform::decode(b, crate::platform::Engine::Ibcmd);
+        // Параметры не выводим: среди них пароли и код разрешения.
+        ensure!(
+            o.status.success(),
+            "rac {}: {}{}",
+            words.join(" "),
+            text(&o.stdout),
+            text(&o.stderr).trim_end()
+        );
+        Ok(text(&o.stdout))
+    }
+
+    fn cluster_args(&self) -> Vec<String> {
+        let mut a = vec![format!("--cluster={}", self.cluster)];
+        if let Some(u) = &self.sessions.cluster_user {
+            a.push(format!("--cluster-user={u}"));
+            a.extend(std::env::var("V8TOOL_CLUSTER_PASSWORD").map(|p| format!("--cluster-pwd={p}")));
+        }
+        a
+    }
+
+    fn infobase_args(&self) -> Vec<String> {
+        let mut a = self.cluster_args();
+        a.push(format!("--infobase={}", self.infobase));
+        a.extend(self.user.map(|u| format!("--infobase-user={u}")));
+        a.extend(self.password.iter().map(|p| format!("--infobase-pwd={p}")));
+        a
+    }
+
+    pub fn access(&self) -> Result<Access> {
+        let info = records(&self.run(&["infobase", "info"], &self.infobase_args())?);
+        let info = info.first().context("rac не вернул сведения о базе")?;
+        let get = |k: &str| Ok((k.to_string(), info.get(k).with_context(|| format!("rac: нет поля {k}"))?.clone()));
+        KEYS.iter().map(|k| get(k)).collect()
+    }
+
+    pub fn restore(&self, access: &Access) -> Result<()> {
+        let mut a = self.infobase_args();
+        a.extend(access.iter().map(|(k, v)| format!("--{k}={v}")));
+        self.run(&["infobase", "update"], &a)?;
+        ensure!(self.access()? == *access, "rac не вернул прежние запреты сеансов и заданий");
+        Ok(())
+    }
+
+    fn sessions(&self) -> Result<Vec<Record>> {
+        let mut a = self.cluster_args();
+        a.push(format!("--infobase={}", self.infobase));
+        Ok(records(&self.run(&["session", "list"], &a)?))
+    }
+
+    /// Если открытые сеансы мешают и завершать их не разрешено, сообщает об этом до любых изменений.
+    pub fn ensure_free(&self) -> Result<()> {
+        let open = self.sessions()?;
+        if self.sessions.open == OpenSessions::Fail && !open.is_empty() {
+            bail!("в базе открыты сеансы:\n{}", describe(&open));
+        }
+        Ok(())
+    }
+
+    /// Запрещает задания и новые сеансы, дожидается конца предупреждения и завершает оставшиеся сеансы.
+    pub fn lock(&self, code: &str) -> Result<()> {
+        let warn = self.sessions.warn_minutes;
+        let from = Local::now() + Span::minutes(warn as i64);
+        let mut a = self.infobase_args();
+        a.extend([
+            "--sessions-deny=on".into(),
+            "--scheduled-jobs-deny=on".into(),
+            format!("--denied-from={}", from.format("%Y-%m-%dT%H:%M:%S")),
+            "--denied-to=".into(),
+            format!("--denied-message={}", self.sessions.message),
+            format!("--permission-code={code}"),
+        ]);
+        self.run(&["infobase", "update"], &a)?;
+        if warn > 0 && !self.sessions()?.is_empty() {
+            println!("Сеансы будут завершены через {warn} мин");
+            while Local::now() < from && !self.sessions()?.is_empty() {
+                sleep(Duration::from_secs(5));
+            }
+        }
+        for _ in 0..12 {
+            let open = self.sessions()?;
+            if open.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                self.sessions.open == OpenSessions::Terminate,
+                "в базе открыты сеансы:\n{}",
+                describe(&open)
+            );
+            println!("Завершаю сеансы:\n{}", describe(&open));
+            for id in open.iter().filter_map(|s| s.get("session")) {
+                let mut a = self.cluster_args();
+                a.extend([format!("--session={id}"), format!("--error-message={}", self.sessions.message)]);
+                // Сеанс мог закончиться сам; оставшиеся увидим при следующем опросе.
+                if let Err(e) = self.run(&["session", "terminate"], &a) {
+                    println!("{e:#}");
+                }
+            }
+            sleep(Duration::from_secs(5));
+        }
+        bail!("сеансы не завершились за минуту:\n{}", describe(&self.sessions()?))
+    }
+}
+
+fn describe(sessions: &[Record]) -> String {
+    let get = |r: &Record, k: &str| r.get(k).cloned().unwrap_or_default();
+    let line = |r: &Record| format!("  {} · {} · {}", get(r, "user-name"), get(r, "app-id"), get(r, "host"));
+    sessions.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// Вывод rac: строки `ключ : значение`, записи разделены пустой строкой, текст в кавычках.
+fn records(s: &str) -> Vec<Record> {
+    let mut out = vec![Record::new()];
+    for line in s.lines() {
+        match line.split_once(':') {
+            Some((k, v)) => {
+                let v = v.trim();
+                let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+                out.last_mut().unwrap().insert(k.trim().into(), v.replace("\"\"", "\""));
+            }
+            None if line.trim().is_empty() => out.push(Record::new()),
+            None => {}
+        }
+    }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rac_output() {
+        let r =
+            super::records("infobase    : 1\nname : \"База: \"\"а\"\"\"\ndenied-from : 2026-12-25T10:00:00\ndescr : \n\ninfobase : 2\n\n");
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            (&*r[0]["name"], &*r[0]["denied-from"], &*r[0]["descr"]),
+            ("База: \"а\"", "2026-12-25T10:00:00", "")
+        );
+    }
+}

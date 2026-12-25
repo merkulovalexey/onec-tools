@@ -3,7 +3,9 @@ use crate::container::{self, Container, Entry, Width};
 use crate::{deflate, scan};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rayon::prelude::*;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -22,6 +24,14 @@ pub fn map(path: &Path) -> Result<memmap2::Mmap> {
     let f = File::open(path).with_context(|| format!("не открыть {}", path.display()))?;
     // SAFETY: файл только читается; изменение другим процессом во время работы не поддерживается.
     unsafe { memmap2::Mmap::map(&f) }.with_context(|| format!("не прочитать {}", path.display()))
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    Ok(hex(&Sha256::digest(&map(path)?[..])))
 }
 
 pub fn sha1_base64(b: &[u8]) -> String {
@@ -118,6 +128,37 @@ impl<'a> CfFile<'a> {
         Ok(Some(bad))
     }
 
+    /// Все повреждения: записи, которые не распаковываются, и расхождения с configinfo.
+    pub fn damage(&self) -> Result<Vec<String>> {
+        let mut bad: Vec<String> = self
+            .main
+            .entries
+            .par_iter()
+            .filter_map(|e| plain(&e.data).err().map(|x| format!("{}: {x}", e.name)))
+            .collect();
+        bad.extend(self.check_hashes()?.unwrap_or_default());
+        bad.sort();
+        Ok(bad)
+    }
+
+    /// Отпечаток содержимого: не зависит от сжатия, порядка записей и служебных индексов.
+    pub fn fingerprint(&self) -> Result<String> {
+        let service = ["configinfo", "versions", "version", "deleted"];
+        let entries: Vec<_> = self.main.entries.iter().filter(|e| !service.contains(&e.name.as_str())).collect();
+        let mut hashes: Vec<(&str, [u8; 32])> = entries
+            .par_iter()
+            .map(|e| Ok((e.name.as_str(), Sha256::digest(&content(&e.data)?).into())))
+            .collect::<Result<_>>()?;
+        hashes.sort();
+        let mut all = Sha256::new();
+        for (name, hash) in hashes {
+            all.update(name.as_bytes());
+            all.update([0]);
+            all.update(hash);
+        }
+        Ok(hex(&all.finalize()))
+    }
+
     /// Пишет во временный файл рядом и переименовывает: прерванная запись не оставит испорченный результат.
     pub fn save(&self, out: &Path) -> Result<()> {
         let mut tmp = out.as_os_str().to_owned();
@@ -136,6 +177,24 @@ impl<'a> CfFile<'a> {
         }
         r
     }
+}
+
+/// Содержимое записи для сравнения. Во вложенном контейнере платформа хранит даты, а хвосты страниц
+/// заполняет случайным содержимым памяти, поэтому две сборки одних исходников побайтно не совпадают.
+pub fn content(data: &[u8]) -> Result<Cow<'_, [u8]>> {
+    let data = plain(data)?.0;
+    if !container::is_container(&data) {
+        return Ok(data);
+    }
+    let Ok(c) = container::read(&data) else { return Ok(data) };
+    let mut out = Vec::with_capacity(data.len());
+    for e in &c.entries {
+        out.extend_from_slice(e.name.as_bytes());
+        out.push(0);
+        out.extend((e.data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&e.data);
+    }
+    Ok(Cow::Owned(out))
 }
 
 /// Распакованные данные записи и признак «была сжата».

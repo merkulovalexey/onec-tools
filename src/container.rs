@@ -133,8 +133,10 @@ impl<'a> Reader<'a> {
 pub fn entry_name(header: &[u8]) -> Result<String> {
     ensure!(header.len() >= 20, "короткий заголовок записи");
     let units: Vec<u16> = header[20..]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .take_while(|c| *c != 0)
         .collect();
     Ok(String::from_utf16(&units)?)
@@ -153,6 +155,15 @@ pub fn read(buf: &[u8]) -> Result<Container<'_>> {
         w,
         end: w.file_header(),
     };
+    if w == Width::W64 && buf.len() == w.file_header() {
+        // Конфигурация БД, которую ещё ни разу не обновляли: платформа пишет один заголовок.
+        return Ok(Container {
+            width: w,
+            header: buf.to_vec(),
+            entries: Vec::new(),
+            end: r.end,
+        });
+    }
     let toc = r.document(w.file_header() as u64).context("оглавление")?;
     let a = w.addr();
     let mut entries = Vec::with_capacity(toc.len() / (3 * a));
@@ -266,6 +277,14 @@ mod tests {
                 assert_eq!((&a.name, &a.header, &a.data), (&b.name, &b.header, &b.data));
             }
         }
+    }
+
+    #[test]
+    fn header_only_container_is_empty() {
+        let mut b = vec![0xff; 8];
+        b.extend([0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let c = read(&b).unwrap();
+        assert!(c.entries.is_empty() && c.end == b.len());
     }
 
     #[test]

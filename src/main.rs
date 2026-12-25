@@ -1,13 +1,16 @@
 use anyhow::{bail, ensure, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use v8tool::cffile::{map, plain, CfFile, BOM};
-use v8tool::meta::{with_text, Kind, Model, Module, ORPHANS};
-use v8tool::{container::Width, dir};
+use std::time::Duration;
+use v8tool::cffile::{map, CfFile, BOM};
+use v8tool::compare::compare;
+use v8tool::meta::{with_text, Model, Module, ORPHANS};
+use v8tool::platform::{Engine, Failure};
+use v8tool::{apply, build, container::Width, deploy, dir};
 
 /// Разборка, сравнение и пересборка .cf/.cfe без платформы 1С.
 #[derive(Parser)]
@@ -49,6 +52,125 @@ enum Cmd {
     Unpack { file: PathBuf, out: PathBuf },
     /// Собрать из каталога, полученного `unpack`
     Pack { dir: PathBuf, out: PathBuf },
+    /// Загрузить файл в информационную базу и обновить конфигурацию БД (нужна платформа 1С)
+    Apply {
+        file: PathBuf,
+        /// Новый или пустой каталог для копии прежней конфигурации БД
+        #[arg(long)]
+        backup: PathBuf,
+        /// Путь к ibcmd
+        #[arg(long, default_value = "ibcmd")]
+        ibcmd: PathBuf,
+        /// Работать через Конфигуратор: путь к 1cv8. Нужен для серверных баз
+        #[arg(long, conflicts_with = "ibcmd")]
+        designer: Option<PathBuf>,
+        /// Предел в минутах для одного вызова платформы, кроме самого обновления БД
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Разрешить изменение структуры БД. Данные удалённых объектов и реквизитов пропадут
+        #[arg(long)]
+        restructure: bool,
+        /// Только показать отличия от базы, ничего в ней не меняя
+        #[arg(long)]
+        dry_run: bool,
+        /// Подключение. ibcmd: --db-path=… --user=…; Конфигуратор: /S сервер\база /N имя. Пароль — в V8TOOL_PASSWORD
+        #[arg(last = true, required = true)]
+        connection: Vec<String>,
+    },
+    /// Собрать .cf/.cfe из XML-исходников (нужна платформа 1С, лицензия не нужна)
+    Build {
+        /// Каталог с Configuration.xml
+        #[arg(long)]
+        src: PathBuf,
+        /// Конфигурация, которую дополняет расширение: .cf или каталог XML
+        #[arg(long)]
+        base: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        tools: Tools,
+    },
+    /// Проверить синтаксис модулей Конфигуратором (нужна лицензия). Код выхода 1, если есть ошибки
+    Check {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Конфигурация, которую дополняют расширения: .cf или каталог XML
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// Режимы /CheckModules через запятую
+        #[arg(long, value_delimiter = ',', default_value = "ThinClient,Server")]
+        modes: Vec<String>,
+        /// Путь к 1cv8
+        #[arg(long, env = "V8TOOL_DESIGNER")]
+        designer: PathBuf,
+        #[command(flatten)]
+        tools: Tools,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Показать, что изменится в базе. Коды: 0 — ничего, 3 — есть отличия, 4 — нужно согласие
+    Plan {
+        #[command(flatten)]
+        at: At,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Записать план в файл
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Обновить базу по настройкам в процессе, который переживает задание CI
+    Deploy {
+        #[command(flatten)]
+        at: At,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// План от `plan`. Если база с тех пор изменилась, обновления не будет
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Согласиться на изменение структуры БД, показанное в плане
+        #[arg(long, requires = "plan")]
+        approve_restructure: bool,
+        /// Менять структуру БД без обработчика backup
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Показать идущее или последнее обновление базы. Код 5 — нужна проверка базы
+    Status {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        json: bool,
+        /// База проверена: вернуть запреты сеансов и разрешить новые обновления
+        #[arg(long)]
+        resolved: bool,
+    },
+    #[command(name = "__launch", hide = true)]
+    Launch { slot: PathBuf, id: String },
+    #[command(name = "__worker", hide = true)]
+    Worker { slot: PathBuf, id: String },
+}
+
+/// Платформа для `build` и `check`.
+#[derive(Args)]
+struct Tools {
+    /// Путь к ibcmd
+    #[arg(long, env = "V8TOOL_IBCMD", default_value = "ibcmd")]
+    ibcmd: PathBuf,
+    /// Предел в минутах для одного вызова платформы
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+}
+
+/// База из файла настроек.
+#[derive(Args)]
+struct At {
+    #[arg(long, default_value = "v8tool.yml")]
+    config: PathBuf,
+    /// Имя базы в настройках
+    #[arg(long)]
+    target: String,
 }
 
 fn main() -> ExitCode {
@@ -62,34 +184,103 @@ fn main() -> ExitCode {
         unsafe { signal(13, 0) };
     }
     match run(Cli::parse().cmd) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("Ошибка: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(Failure::code_of(&e))
         }
     }
 }
 
-fn run(cmd: Cmd) -> Result<bool> {
-    match cmd {
-        Cmd::Info { file } => info(&file),
-        Cmd::Verify { file } => verify(&file),
-        Cmd::Modules { file, out } => modules(&file, &out),
-        Cmd::Diff { old, new, text } => diff(&old, &new, text),
-        Cmd::Patch { file, from, out, dry_run } => patch(&file, &from, &out, dry_run),
+/// Код выхода: 0 — всё в порядке, 1 — есть отличия или ошибки в файле, остальные — у `plan` и `deploy`.
+fn run(cmd: Cmd) -> Result<u8> {
+    let ok = match cmd {
+        Cmd::Info { file } => info(&file)?,
+        Cmd::Verify { file } => verify(&file)?,
+        Cmd::Modules { file, out } => modules(&file, &out)?,
+        Cmd::Diff { old, new, text } => diff(&old, &new, text)?,
+        Cmd::Patch { file, from, out, dry_run } => patch(&file, &from, &out, dry_run)?,
         Cmd::Unpack { file, out } => {
             let buf = map(&file)?;
             println!("Записей: {}", dir::unpack(&CfFile::parse(&buf)?, &out)?);
-            Ok(true)
+            true
         }
         Cmd::Pack { dir, out } => {
             let changed = dir::pack(&dir, &out)?;
             println!("Изменено записей: {}", changed.len());
             changed.iter().for_each(|n| println!("  {n}"));
-            Ok(true)
+            true
         }
-    }
+        Cmd::Apply {
+            file,
+            backup,
+            ibcmd,
+            designer,
+            timeout,
+            restructure,
+            dry_run,
+            connection,
+        } => {
+            let (engine, program) = designer.map_or((Engine::Ibcmd, ibcmd), |d| (Engine::Designer, d));
+            let opt = apply::Options {
+                engine,
+                program,
+                connection,
+                password: std::env::var("V8TOOL_PASSWORD").ok().filter(|p| !p.is_empty()),
+                timeout: Duration::from_secs(timeout * 60),
+                restructure,
+                dry_run,
+            };
+            apply::apply(&file, &backup, opt)?;
+            true
+        }
+        Cmd::Build { src, base, out, tools } => {
+            build::build(&src, base.as_deref(), &out, &tools.ibcmd, Duration::from_secs(tools.timeout * 60))?;
+            true
+        }
+        Cmd::Check {
+            files,
+            base,
+            modes,
+            designer,
+            tools,
+            json,
+        } => {
+            let modes: Vec<_> = modes.iter().map(|m| format!("-{}", m.trim_start_matches('-'))).collect();
+            let limit = Duration::from_secs(tools.timeout * 60);
+            let found = build::check(&files, base.as_deref(), &modes, &tools.ibcmd, &designer, limit)?;
+            if json {
+                println!("{}", serde_json::json!({ "format": 1, "problems": found }));
+            } else {
+                for p in &found {
+                    println!("{}({},{}): {}", p.module, p.line, p.column, p.message);
+                }
+                println!("Ошибок: {}", found.len());
+            }
+            found.is_empty()
+        }
+        Cmd::Plan { at, files, out, json } => return deploy::plan(&at.config, &at.target, &files, out.as_deref(), json),
+        Cmd::Deploy {
+            at,
+            files,
+            plan,
+            approve_restructure,
+            no_backup,
+        } => {
+            return deploy::deploy(deploy::Request {
+                config: &at.config,
+                target: &at.target,
+                files: &files,
+                plan: plan.as_deref(),
+                approve: approve_restructure,
+                no_backup,
+            })
+        }
+        Cmd::Status { at, json, resolved } => return deploy::status(&at.config, &at.target, json, resolved),
+        Cmd::Launch { slot, id } => return deploy::detach::launcher(&slot, &id),
+        Cmd::Worker { slot, id } => return deploy::worker(&slot, &id),
+    };
+    Ok(!ok as u8)
 }
 
 fn info(file: &Path) -> Result<bool> {
@@ -124,24 +315,16 @@ fn info(file: &Path) -> Result<bool> {
 fn verify(file: &Path) -> Result<bool> {
     let buf = map(file)?;
     let cf = CfFile::parse(&buf)?;
-    let mut bad: Vec<String> = cf
-        .main
-        .entries
-        .par_iter()
-        .filter_map(|e| plain(&e.data).err().map(|x| format!("{}: {x}", e.name)))
-        .collect();
-    let hashes = cf.check_hashes()?;
+    let bad = cf.damage()?;
     println!("Записей: {}", cf.main.entries.len());
     println!(
         "Хеши:    {}",
-        if hashes.is_some() {
+        if cf.is_extension() {
             "проверены по configinfo"
         } else {
             "в .cf не хранятся"
         }
     );
-    bad.extend(hashes.unwrap_or_default());
-    bad.sort();
     bad.iter().for_each(|b| println!("  {b}"));
     println!(
         "{}",
@@ -192,74 +375,7 @@ fn modules(file: &Path, out: &Path) -> Result<bool> {
 
 fn diff(old: &Path, new: &Path, text: bool) -> Result<bool> {
     let (ab, bb) = (map(old)?, map(new)?);
-    let (a, b) = (CfFile::parse(&ab)?, CfFile::parse(&bb)?);
-    let (ma, mb) = (Model::build(&a)?, Model::build(&b)?);
-    let (ta, tb) = (ma.modules(&a)?.0, mb.modules(&b)?.0);
-    let (ia, ib) = (a.index(), b.index());
-    let mut lines: BTreeMap<String, (char, String)> = BTreeMap::new();
-
-    let olds: HashMap<&str, &str> = ta.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
-    let news: HashMap<&str, &str> = tb.iter().map(|m| (m.path.as_str(), m.text.as_str())).collect();
-    for m in &tb {
-        match olds.get(m.path.as_str()) {
-            None => drop(lines.insert(m.path.clone(), ('+', String::new()))),
-            Some(o) if *o != m.text => {
-                let body = if text {
-                    let d = similar::TextDiff::from_lines(*o, m.text.as_str());
-                    d.unified_diff().context_radius(3).to_string().replace('\r', "")
-                } else {
-                    String::new()
-                };
-                lines.insert(m.path.clone(), ('~', body));
-            }
-            _ => {}
-        }
-    }
-    for m in ta.iter().filter(|m| !news.contains_key(m.path.as_str())) {
-        lines.insert(m.path.clone(), ('-', String::new()));
-    }
-
-    // Остальные записи: свойства объектов, макеты, формы без модуля. Модули уже показаны выше.
-    let pure = |ms: &[Module], cf: &CfFile| -> std::collections::HashSet<String> {
-        ms.iter()
-            .filter(|m| matches!(m.kind, Kind::Text | Kind::Raw))
-            .map(|m| cf.main.entries[m.entry].name.clone())
-            .collect()
-    };
-    let (pa, pb) = (pure(&ta, &a), pure(&tb, &b));
-    let form_texts = |ms: &[Module]| -> HashMap<usize, String> {
-        ms.iter()
-            .filter(|m| matches!(m.kind, Kind::ManagedForm | Kind::OrdinaryForm))
-            .map(|m| (m.entry, m.text.clone()))
-            .collect()
-    };
-    let (fa, fb) = (form_texts(&ta), form_texts(&tb));
-    for (name, &j) in &ib {
-        if matches!(*name, "configinfo" | "versions" | "version") || pb.contains(*name) {
-            continue;
-        }
-        let label = mb.label(name);
-        let Some(&i) = ia.get(name) else {
-            lines.insert(label, ('+', String::new()));
-            continue;
-        };
-        let (da, db) = (&a.main.entries[i].data, &b.main.entries[j].data);
-        if da == db {
-            continue;
-        }
-        // В записи формы лежит и модуль: сравниваем её с одинаковым текстом модуля.
-        if let (Some(old_text), Some(m)) = (fa.get(&i), tb.iter().find(|m| m.entry == j && fb.contains_key(&j))) {
-            if with_text(da, m.kind, old_text)? == with_text(db, m.kind, old_text)? {
-                continue;
-            }
-        }
-        if plain(da)?.0 != plain(db)?.0 {
-            lines.insert(label, ('~', String::new()));
-        }
-    }
-    for name in ia.keys().filter(|n| !ib.contains_key(**n) && !pa.contains(**n)) {
-        lines.insert(ma.label(name), ('-', String::new()));
-    }
+    let lines = compare(&CfFile::parse(&ab)?, &CfFile::parse(&bb)?, text)?;
     for (path, (mark, body)) in &lines {
         println!("{mark} {path}");
         print!("{body}");

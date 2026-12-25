@@ -171,7 +171,7 @@ fn scan_entry(owner: &str, s: &str, wanted: &HashSet<&str>) -> Scan {
 }
 
 /// Заголовок описания объекта: `{1,0,<guid>}`, в объектах старых версий — `{0,0,<guid>}`.
-fn object_id(s: &str) -> Option<&str> {
+pub fn object_id(s: &str) -> Option<&str> {
     let t = s.strip_prefix("1,0,").or_else(|| s.strip_prefix("0,0,"))?;
     t.get(..36).filter(|g| scan::is_guid(g))
 }

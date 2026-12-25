@@ -1,0 +1,76 @@
+# Сборка расширения или конфигурации и обновление базы. Инструкция: docs/DEPLOY.md
+#
+# include: { local: v8tool.gitlab-ci.yml }
+# variables: { V8TOOL_SRC: src/cfe/Доработка, V8TOOL_FILE: Доработка.cfe, V8TOOL_TARGET: test }
+#
+# Пароль V8TOOL_PASSWORD задайте в настройках CI/CD: Masked, Protected.
+stages: [build, check, plan, deploy]
+
+variables:
+  V8TOOL_IMAGE: ""         # ваш образ с платформой и v8tool; распространять платформу нельзя
+  V8TOOL_SRC: ""           # каталог с Configuration.xml
+  V8TOOL_FILE: ""          # имя результата: .cf или .cfe
+  V8TOOL_CONFIG: v8tool.yml
+  V8TOOL_TARGET: ""        # имя базы из v8tool.yml
+
+.v8tool:platform:
+  image: $V8TOOL_IMAGE
+  tags: [onec-build]       # раннер с платформой
+
+.v8tool:base:
+  tags: [onec-deploy]      # раннер shell рядом с сервером 1С, доступен только защищённым веткам
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  interruptible: false
+  resource_group: v8tool-$V8TOOL_TARGET
+
+v8tool:build:
+  extends: .v8tool:platform
+  stage: build
+  script:
+    # Базовая конфигурация нужна, если расширение без неё не загружается: добавьте --base base.cf
+    - v8tool build --src "$V8TOOL_SRC" --out "$V8TOOL_FILE"
+    - v8tool verify "$V8TOOL_FILE"
+  artifacts:
+    paths: ["$V8TOOL_FILE", "$V8TOOL_FILE.json"]
+    expire_in: 1 month
+
+# Нужна лицензия на Конфигуратор и V8TOOL_DESIGNER в образе. Без лицензии отключите: rules: [{ when: never }]
+v8tool:check:
+  extends: .v8tool:platform
+  stage: check
+  resource_group: v8tool-license
+  script:
+    - v8tool check "$V8TOOL_FILE"
+
+v8tool:plan:
+  extends: .v8tool:base
+  stage: plan
+  script:
+    - v8tool plan --config "$V8TOOL_CONFIG" --target "$V8TOOL_TARGET" --out plan.json "$V8TOOL_FILE"
+  # 3 — есть отличия, 4 — нужно согласие. Любой другой код останавливает конвейер.
+  allow_failure:
+    exit_codes: [3, 4]
+  artifacts:
+    when: always
+    paths: [plan.json]     # содержит имена объектов: не открывайте артефакты посторонним
+    expire_in: 1 month
+
+# Ставит всё, что не меняет структуру БД. Иначе код 4: посмотрите план и запустите deploy:restructure.
+v8tool:deploy:
+  extends: .v8tool:base
+  stage: deploy
+  script:
+    - v8tool deploy --config "$V8TOOL_CONFIG" --target "$V8TOOL_TARGET" --plan plan.json "$V8TOOL_FILE"
+  allow_failure:
+    exit_codes: [4]
+
+v8tool:deploy:restructure:
+  extends: .v8tool:base
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+  script:
+    - v8tool deploy --config "$V8TOOL_CONFIG" --target "$V8TOOL_TARGET" --plan plan.json --approve-restructure "$V8TOOL_FILE"

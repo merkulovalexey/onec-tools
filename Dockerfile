@@ -1,36 +1,51 @@
 # Статические сборки для Linux (musl): работают в любом дистрибутиве.
 #   docker buildx build --platform linux/amd64 -o dist .
 #   docker buildx build --platform linux/arm64 -o dist .
+# Windows x86_64 (кросс-сборка MinGW, тесты проходят в Linux):
+#   docker buildx build --target windows -o dist .
 FROM rust:1-alpine AS src
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && touch src/lib.rs && echo 'fn main() {}' > src/main.rs && cargo fetch --locked
 COPY src src
 COPY tests tests
+COPY examples examples
 
 FROM src AS test
 RUN cargo test --locked --offline -j4 && touch /tests-passed
 
 FROM src AS release
 RUN CARGO_PROFILE_RELEASE_STRIP=true cargo build --release --locked --offline -j4
-COPY README.md LICENSE-MIT LICENSE-APACHE ./
-# Тексты лицензий библиотек, которые вошли в бинарник.
+COPY README.md LICENSE-MIT LICENSE-APACHE licenses.sh ./
 RUN set -eu; \
     out=/out/v8tool-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-linux-$(uname -m); \
-    mkdir -p "$out/licenses"; \
+    mkdir -p "$out"; \
     cp target/release/v8tool README.md LICENSE-MIT LICENSE-APACHE "$out/"; \
-    cargo tree --locked --offline -e normal --prefix none -f '{p}' | sed 's/ (.*//' | sort -u | grep -v '^v8tool ' | \
-    while read -r name ver; do \
-        d=$(echo /usr/local/cargo/registry/src/*/"$name-${ver#v}"); \
-        mkdir "$out/licenses/$name-${ver#v}"; \
-        find "$d" -maxdepth 1 -type f \( -iname 'licen[sc]e*' -o -iname 'copying*' -o -iname 'unlicense*' -o -iname 'notice*' \) -exec cp {} "$out/licenses/$name-${ver#v}/" \; ; \
-        rmdir "$out/licenses/$name-${ver#v}" 2>/dev/null && { echo "нет текста лицензии: $name $ver"; exit 1; } || true; \
-    done; \
-    mkdir "$out/licenses/zlib" "$out/licenses/rust-std"; \
-    cp "$(find /usr/local/cargo/registry/src/*/libz-sys-*/src/zlib -maxdepth 1 -name LICENSE | head -1)" "$out/licenses/zlib/"; \
-    cp /usr/local/rustup/toolchains/*/share/doc/rust/COPYRIGHT-library.html "$out/licenses/rust-std/"
+    sh licenses.sh "$(rustc -vV | sed -n 's/^host: //p')" "$out/licenses"
 COPY --from=test /tests-passed /tests-passed
 RUN cd /out && for d in *; do tar czf "$d.tar.gz" "$d" && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && rm -r "$d"; done
+
+# Debian: в Alpine для arm64 нет пакета mingw-w64-gcc.
+FROM rust:1-slim AS windows-build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip && rustup target add x86_64-pc-windows-gnu
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY tests tests
+COPY examples examples
+RUN cargo fetch --locked
+RUN CARGO_PROFILE_RELEASE_STRIP=true cargo build --release --locked --offline -j4 --target x86_64-pc-windows-gnu
+COPY README.md LICENSE-MIT LICENSE-APACHE licenses.sh ./
+RUN set -eu; \
+    out=/out/v8tool-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-windows-x86_64; \
+    mkdir -p "$out"; \
+    cp target/x86_64-pc-windows-gnu/release/v8tool.exe README.md LICENSE-MIT LICENSE-APACHE "$out/"; \
+    sh licenses.sh x86_64-pc-windows-gnu "$out/licenses"
+COPY --from=test /tests-passed /tests-passed
+RUN cd /out && for d in *; do zip -qr "$d.zip" "$d" && sha256sum "$d.zip" > "$d.zip.sha256" && rm -r "$d"; done
+
+FROM scratch AS windows
+COPY --from=windows-build /out/ /
 
 FROM scratch
 COPY --from=release /out/ /
