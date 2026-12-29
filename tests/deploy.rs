@@ -333,3 +333,20 @@ fn status_at_the_same_moment_does_not_break_other_commands() {
         assert_eq!(code, if plan { 3 } else { 0 }, "{out}");
     }
 }
+
+#[test]
+fn bases_are_listed_through_a_temporary_ras() {
+    let l = Lab::file("bases", "");
+    let (code, out) = l.run(&["bases", "--agent", "srv:1540", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!((&v["bases"][0]["name"], &v["bases"][1]["name"]), (&"other".into(), &"База".into()));
+    // Временный ras запущен для нашего агента и остановлен вместе с командой.
+    let log = l.0.log();
+    let run = log.lines().find(|x| x.starts_with("cluster --port=")).unwrap();
+    let port = run.strip_prefix("cluster --port=").unwrap().strip_suffix(" srv:1540").unwrap();
+    assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err());
+    l.0.flag("no-ras");
+    let (code, out) = l.run(&["bases"]);
+    assert!(code == 2 && out.contains("ras завершился"), "{out}");
+}

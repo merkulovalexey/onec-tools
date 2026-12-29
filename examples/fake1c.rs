@@ -1,4 +1,4 @@
-//! Подставная платформа 1С для тестов. Под именем `ibcmd`, `1cv8` или `rac` ведёт себя как эта программа.
+//! Подставная платформа 1С для тестов. Под именем `ibcmd`, `1cv8`, `rac` или `ras` ведёт себя как эта программа.
 //!
 //! База — каталог `ib` рядом с программой: `main.cfe` — редактируемая конфигурация, `db.cfe` — конфигурация
 //! БД, нет файлов — нет расширения. Файлы-флаги там же включают сбои.
@@ -56,6 +56,7 @@ fn main() {
         "ibcmd" => ibcmd(&ib, &a),
         "1cv8" => designer(&ib, &a),
         "rac" => rac(&ib, &a),
+        "ras" => ras(&ib, &a),
         n => panic!("неизвестное имя {n}"),
     });
 }
@@ -167,5 +168,16 @@ fn rac(ib: &Ib, a: &[&str]) -> i32 {
         ["session", "terminate", ..] => fs::write(ib.at("sessions"), "").unwrap(),
         _ => return 255,
     }
+    0
+}
+
+/// Слушает порт, пока его не остановят.
+fn ras(ib: &Ib, a: &[&str]) -> i32 {
+    if ib.flag("no-ras") {
+        return 1;
+    }
+    let port = a.iter().find_map(|x| x.strip_prefix("--port=")).unwrap();
+    let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
+    listener.incoming().for_each(drop);
     0
 }

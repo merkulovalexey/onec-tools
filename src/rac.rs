@@ -2,9 +2,11 @@
 use crate::config::{OpenSessions, Sessions, Target};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Duration as Span, Local};
+use serde::Serialize;
 use std::collections::BTreeMap;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -61,32 +63,11 @@ impl<'a> Rac<'a> {
     }
 
     fn run(&self, words: &[&str], args: &[String]) -> Result<String> {
-        let o = Command::new(&self.program)
-            .arg(&self.sessions.ras)
-            .args(words)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("не запустить {}", self.program.display()))?;
-        let text = |b: &[u8]| crate::platform::decode(b, crate::platform::Engine::Ibcmd);
-        // Параметры не выводим: среди них пароли и код разрешения.
-        ensure!(
-            o.status.success(),
-            "rac {}: {}{}",
-            words.join(" "),
-            text(&o.stdout),
-            text(&o.stderr).trim_end()
-        );
-        Ok(text(&o.stdout))
+        run(&self.program, &self.sessions.ras, words, args)
     }
 
     fn cluster_args(&self) -> Vec<String> {
-        let mut a = vec![format!("--cluster={}", self.cluster)];
-        if let Some(u) = &self.sessions.cluster_user {
-            a.push(format!("--cluster-user={u}"));
-            a.extend(std::env::var("V8TOOL_CLUSTER_PASSWORD").map(|p| format!("--cluster-pwd={p}")));
-        }
-        a
+        cluster_args(&self.cluster, self.sessions.cluster_user.as_deref())
     }
 
     fn infobase_args(&self) -> Vec<String> {
@@ -170,6 +151,99 @@ impl<'a> Rac<'a> {
         }
         bail!("сеансы не завершились за минуту:\n{}", describe(&self.sessions()?))
     }
+}
+
+fn run(program: &Path, ras: &str, words: &[&str], args: &[String]) -> Result<String> {
+    let o = Command::new(program)
+        .arg(ras)
+        .args(words)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("не запустить {}", program.display()))?;
+    let text = |b: &[u8]| crate::platform::decode(b, crate::platform::Engine::Ibcmd);
+    // Параметры не выводим: среди них пароли и код разрешения.
+    ensure!(
+        o.status.success(),
+        "rac {}: {}{}",
+        words.join(" "),
+        text(&o.stdout),
+        text(&o.stderr).trim_end()
+    );
+    Ok(text(&o.stdout))
+}
+
+fn cluster_args(cluster: &str, user: Option<&str>) -> Vec<String> {
+    let mut a = vec![format!("--cluster={cluster}")];
+    if let Some(u) = user {
+        a.push(format!("--cluster-user={u}"));
+        a.extend(std::env::var("V8TOOL_CLUSTER_PASSWORD").map(|p| format!("--cluster-pwd={p}")));
+    }
+    a
+}
+
+/// Сервер администрирования на время одной команды: постоянная служба `ras` не нужна.
+pub struct TempRas {
+    child: Child,
+    pub address: String,
+}
+
+impl TempRas {
+    /// `rac` и `ras` ставятся вместе, поэтому второй ищем рядом с первым.
+    pub fn start(rac: &Path, agent: &str) -> Result<TempRas> {
+        let program = rac.with_file_name(format!("ras{}", std::env::consts::EXE_SUFFIX));
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let child = Command::new(&program)
+            .args(["cluster", &format!("--port={port}"), agent])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("не запустить {}", program.display()))?;
+        let mut ras = TempRas {
+            child,
+            address: format!("127.0.0.1:{port}"),
+        };
+        for _ in 0..150 {
+            if TcpStream::connect(&ras.address).is_ok() {
+                return Ok(ras);
+            }
+            if let Some(status) = ras.child.try_wait()? {
+                bail!("ras завершился сразу после запуска: {status}");
+            }
+            sleep(Duration::from_millis(100));
+        }
+        bail!("ras не ответил за 15 секунд");
+    }
+}
+
+impl Drop for TempRas {
+    fn drop(&mut self) {
+        _ = self.child.kill();
+        _ = self.child.wait();
+    }
+}
+
+#[derive(Serialize)]
+pub struct Base {
+    pub name: String,
+    pub description: String,
+}
+
+/// Базы всех кластеров, которые видит `ras`.
+pub fn bases(rac: &Path, ras: &str, cluster_user: Option<&str>) -> Result<Vec<Base>> {
+    let mut out = Vec::new();
+    for c in records(&run(rac, ras, &["cluster", "list"], &[])?) {
+        let id = c.get("cluster").context("rac: кластер без идентификатора")?;
+        for mut r in records(&run(rac, ras, &["infobase", "summary", "list"], &cluster_args(id, cluster_user))?) {
+            out.push(Base {
+                name: r.remove("name").context("rac: база без имени")?,
+                description: r.remove("descr").unwrap_or_default(),
+            });
+        }
+    }
+    out.sort_by_key(|b| b.name.to_lowercase());
+    Ok(out)
 }
 
 fn describe(sessions: &[Record]) -> String {

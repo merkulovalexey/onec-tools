@@ -25,6 +25,13 @@ RUN set -eu; \
 COPY --from=test /tests-passed /tests-passed
 RUN cd /out && for d in *; do tar czf "$d.tar.gz" "$d" && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && rm -r "$d"; done
 
+# Окно для Windows. Версия общая с v8tool: оболочка проверяет её при запуске.
+FROM mcr.microsoft.com/dotnet/sdk:9.0 AS ui
+WORKDIR /src
+COPY Cargo.toml .
+COPY windows windows
+RUN dotnet build windows -c Release -o /out -p:Version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
 # Debian: в Alpine для arm64 нет пакета mingw-w64-gcc.
 FROM rust:1-slim AS windows-build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 zip && rustup target add x86_64-pc-windows-gnu
@@ -36,10 +43,11 @@ COPY examples examples
 RUN cargo fetch --locked
 RUN CARGO_PROFILE_RELEASE_STRIP=true cargo build --release --locked --offline -j4 --target x86_64-pc-windows-gnu
 COPY README.md LICENSE-MIT LICENSE-APACHE licenses.sh ./
+COPY --from=ui /out/ ui/
 RUN set -eu; \
     out=/out/v8tool-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-windows-x86_64; \
     mkdir -p "$out"; \
-    cp target/x86_64-pc-windows-gnu/release/v8tool.exe README.md LICENSE-MIT LICENSE-APACHE "$out/"; \
+    cp ui/v8tool-ui.exe ui/v8tool-ui.exe.config target/x86_64-pc-windows-gnu/release/v8tool.exe README.md LICENSE-MIT LICENSE-APACHE "$out/"; \
     sh licenses.sh x86_64-pc-windows-gnu "$out/licenses"
 COPY --from=test /tests-passed /tests-passed
 RUN cd /out && for d in *; do zip -qr "$d.zip" "$d" && sha256sum "$d.zip" > "$d.zip.sha256" && rm -r "$d"; done

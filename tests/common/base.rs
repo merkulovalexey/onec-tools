@@ -15,7 +15,7 @@ impl Base {
         d.ok(&["patch", "a.cfe", "--from", "m", "--out", "b.cfe"]);
         let bin = Path::new(env!("CARGO_BIN_EXE_v8tool")).with_file_name("examples");
         let fake = bin.join(format!("fake1c{EXE_SUFFIX}"));
-        for name in ["ibcmd", "1cv8", "rac"] {
+        for name in ["ibcmd", "1cv8", "rac", "ras"] {
             let to = d.0.join(format!("{name}{EXE_SUFFIX}"));
             // macOS проверяет каждый новый исполняемый файл при первом запуске, поэтому лучше ссылка.
             if fs::hard_link(&fake, &to).is_err() {

@@ -7,3 +7,6 @@
 !tests
 !examples
 !licenses.sh
+!windows
+windows/bin
+windows/obj

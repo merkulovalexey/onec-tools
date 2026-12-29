@@ -10,6 +10,7 @@ use v8tool::cffile::{map, CfFile, BOM};
 use v8tool::compare::compare;
 use v8tool::meta::{with_text, Model, Module, ORPHANS};
 use v8tool::platform::{Engine, Failure};
+use v8tool::rac::{bases, TempRas};
 use v8tool::{apply, build, container::Width, deploy, dir};
 
 /// Разборка, сравнение и пересборка .cf/.cfe без платформы 1С.
@@ -23,7 +24,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Сведения о файле: вид, имя, версия, число записей и модулей
-    Info { file: PathBuf },
+    Info {
+        file: PathBuf,
+        /// Только вид, имя и версия
+        #[arg(long)]
+        json: bool,
+    },
     /// Проверить целостность: структура, распаковка всех записей, хеши configinfo
     Verify { file: PathBuf },
     /// Выгрузить модули .bsl в каталоги, как в XML-выгрузке платформы
@@ -146,6 +152,22 @@ enum Cmd {
         #[arg(long)]
         resolved: bool,
     },
+    /// Перечислить базы кластера серверов 1С. Пароль администратора кластера — в V8TOOL_CLUSTER_PASSWORD
+    Bases {
+        /// Путь к rac; ras ищется рядом с ним
+        #[arg(long, env = "V8TOOL_RAC")]
+        rac: PathBuf,
+        /// Агент сервера 1С: ras для него запускается на время команды
+        #[arg(long, default_value = "localhost:1540")]
+        agent: String,
+        /// Уже работающий ras вместо временного
+        #[arg(long, conflicts_with = "agent")]
+        ras: Option<String>,
+        #[arg(long)]
+        cluster_user: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__launch", hide = true)]
     Launch { slot: PathBuf, id: String },
     #[command(name = "__worker", hide = true)]
@@ -195,7 +217,7 @@ fn main() -> ExitCode {
 /// Код выхода: 0 — всё в порядке, 1 — есть отличия или ошибки в файле, остальные — у `plan` и `deploy`.
 fn run(cmd: Cmd) -> Result<u8> {
     let ok = match cmd {
-        Cmd::Info { file } => info(&file)?,
+        Cmd::Info { file, json } => info(&file, json)?,
         Cmd::Verify { file } => verify(&file)?,
         Cmd::Modules { file, out } => modules(&file, &out)?,
         Cmd::Diff { old, new, text } => diff(&old, &new, text)?,
@@ -277,16 +299,45 @@ fn run(cmd: Cmd) -> Result<u8> {
             })
         }
         Cmd::Status { at, json, resolved } => return deploy::status(&at.config, &at.target, json, resolved),
+        Cmd::Bases {
+            rac,
+            agent,
+            ras,
+            cluster_user,
+            json,
+        } => {
+            let temp = ras.is_none().then(|| TempRas::start(&rac, &agent)).transpose()?;
+            let ras = temp.as_ref().map_or(ras.as_deref().unwrap_or_default(), |t| &t.address);
+            let found = bases(&rac, ras, cluster_user.as_deref())?;
+            if json {
+                println!("{}", serde_json::json!({ "format": 1, "bases": found }));
+            } else {
+                found.iter().for_each(|b| println!("{}\t{}", b.name, b.description));
+            }
+            true
+        }
         Cmd::Launch { slot, id } => return deploy::detach::launcher(&slot, &id),
         Cmd::Worker { slot, id } => return deploy::worker(&slot, &id),
     };
     Ok(!ok as u8)
 }
 
-fn info(file: &Path) -> Result<bool> {
+fn info(file: &Path, json: bool) -> Result<bool> {
     let buf = map(file)?;
     let cf = CfFile::parse(&buf)?;
     let model = Model::build(&cf)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "format": 1,
+                "kind": if cf.is_extension() { "extension" } else { "configuration" },
+                "name": model.config_name,
+                "version": model.config_version,
+            })
+        );
+        return Ok(true);
+    }
     let (mods, closed) = model.modules(&cf)?;
     println!(
         "Вид:        {}",
