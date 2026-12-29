@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,6 +19,13 @@ public sealed class Settings
     public string GitLabUrl { get; set; } = "";
     public string Project { get; set; } = "";
     public string TokenData { get; set; } = "";
+
+    /// <summary>За сколько минут предупреждать о завершении сеансов.</summary>
+    public int WarnMinutes { get; set; } = 5;
+    public bool MakeCopy { get; set; } = true;
+    public string CopyFolder { get; set; } = "";
+    /// <summary>Расширения, с которых сняли галочку: `сервер\база|имя`.</summary>
+    public List<string> Skipped { get; set; } = new();
 
     [ScriptIgnore]
     public string Password { get => Decrypt(PasswordData); set => PasswordData = Encrypt(value); }

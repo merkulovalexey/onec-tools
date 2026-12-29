@@ -3,6 +3,7 @@ use crate::config::{OpenSessions, Sessions, Target};
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Duration as Span, Local};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ pub struct Rac<'a> {
     password: Option<String>,
     cluster: String,
     infobase: String,
+    temp: RefCell<Option<TempRas>>,
 }
 
 type Record = BTreeMap<String, String>;
@@ -45,6 +47,7 @@ impl<'a> Rac<'a> {
             password: target.password(),
             cluster: String::new(),
             infobase: String::new(),
+            temp: RefCell::new(None),
         };
         let base = target.connection.base.as_deref().unwrap_or_default();
         // На одном ras бывает несколько кластеров: ищем тот, где есть наша база.
@@ -59,11 +62,22 @@ impl<'a> Rac<'a> {
                 return Ok(Some(rac));
             }
         }
-        bail!("в кластере {} нет базы {base}", sessions.ras)
+        let at = sessions.ras.as_ref().or(sessions.agent.as_ref());
+        bail!("в кластере {} нет базы {base}", at.map_or("", String::as_str))
     }
 
     fn run(&self, words: &[&str], args: &[String]) -> Result<String> {
-        run(&self.program, &self.sessions.ras, words, args)
+        if let Some(ras) = &self.sessions.ras {
+            return run(&self.program, ras, words, args);
+        }
+        // Обновление идёт долго. Если временный ras за это время остановили, запреты всё равно надо вернуть.
+        let mut temp = self.temp.borrow_mut();
+        if !temp.as_mut().is_some_and(TempRas::alive) {
+            let agent = self.sessions.agent.as_deref().unwrap_or_default();
+            *temp = Some(TempRas::start(&self.program, agent)?);
+        }
+        let ras = temp.as_ref().map_or("", |t| &t.address);
+        run(&self.program, ras, words, args)
     }
 
     fn cluster_args(&self) -> Vec<String> {
@@ -214,6 +228,10 @@ impl TempRas {
             sleep(Duration::from_millis(100));
         }
         bail!("ras не ответил за 15 секунд");
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 

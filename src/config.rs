@@ -60,7 +60,7 @@ pub struct Target {
     #[serde(default)]
     pub restructure: Restructure,
     pub sessions: Option<Sessions>,
-    pub backup: Option<Hook>,
+    pub backup: Option<Backup>,
     #[serde(default)]
     pub after: Vec<Hook>,
     /// Время, когда можно обновлять: `22:00-06:00`, местное время машины.
@@ -104,8 +104,10 @@ pub enum Restructure {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Sessions {
-    /// Адрес сервера администрирования `ras`.
-    pub ras: String,
+    /// Адрес работающего сервера администрирования `ras`.
+    pub ras: Option<String>,
+    /// Агент сервера 1С: `ras` для него запускается на время обновления.
+    pub agent: Option<String>,
     #[serde(default)]
     pub open: OpenSessions,
     /// За сколько минут до завершения сеансов объявить о блокировке.
@@ -132,6 +134,18 @@ pub enum OpenSessions {
 #[serde(deny_unknown_fields)]
 pub struct Hook {
     pub command: String,
+}
+
+/// Копия базы перед обновлением: выгрузка средствами 1С или своя команда.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Backup {
+    pub command: Option<String>,
+    /// Каталог для выгрузок `.dt`.
+    pub dt: Option<PathBuf>,
+    /// Делать копию и тогда, когда структура БД не меняется.
+    #[serde(default)]
+    pub always: bool,
 }
 
 impl Config {
@@ -169,6 +183,14 @@ impl Target {
             _ => bail!("connection: нужны либо server и base, либо file"),
         }
         ensure!(!self.files.is_empty(), "files пуст");
+        if let Some(s) = &self.sessions {
+            ensure!(s.ras.is_some() != s.agent.is_some(), "sessions: нужен либо ras, либо agent");
+        }
+        if let Some(b) = &self.backup {
+            ensure!(b.command.is_some() != b.dt.is_some(), "backup: нужен либо command, либо dt");
+            // Обновление идёт в другом процессе со своим рабочим каталогом.
+            ensure!(b.dt.as_ref().is_none_or(|d| d.is_absolute()), "backup.dt: нужен полный путь");
+        }
         if let Some(w) = &self.window {
             in_window(w, NaiveTime::MIN)?;
         }
@@ -316,6 +338,10 @@ mod tests {
             "{connection: {file: /a}, files: [A], restrukture: allow}",
             "{connection: {server: s, base: b}, engine: ibcmd, files: [A]}",
             "{connection: {file: /a}, files: [A], sessions: {ras: r}}",
+            "{connection: {server: s, base: b}, files: [A], sessions: {}}",
+            "{connection: {server: s, base: b}, files: [A], sessions: {ras: r, agent: a}}",
+            "{connection: {file: /a}, files: [A], backup: {dt: copies}}",
+            "{connection: {file: /a}, files: [A], backup: {dt: /c, command: x}}",
         ] {
             let t = serde_yaml_ng::from_str::<Target>(t)
                 .map_err(anyhow::Error::from)

@@ -32,6 +32,9 @@ pub struct State {
     /// Началась загрузка в базу: с этого момента обрыв требует проверки.
     pub touched: bool,
     pub installed: Vec<String>,
+    /// Выгрузка базы, сделанная перед этим обновлением.
+    #[serde(default)]
+    pub backup: Option<PathBuf>,
     /// Запреты сеансов до обновления; None — их не меняли или уже вернули.
     pub access: Option<Access>,
     pub code: Option<u8>,

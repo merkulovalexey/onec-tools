@@ -138,9 +138,12 @@ enum Cmd {
         /// Согласиться на изменение структуры БД, показанное в плане
         #[arg(long, requires = "plan")]
         approve_restructure: bool,
-        /// Менять структуру БД без обработчика backup
+        /// Не делать копию базы, даже если меняется структура БД
         #[arg(long)]
         no_backup: bool,
+        /// Обновить динамически, не завершая сеансы. Только если структура БД не меняется
+        #[arg(long, conflicts_with = "approve_restructure")]
+        dynamic: bool,
     },
     /// Показать идущее или последнее обновление базы. Код 5 — нужна проверка базы
     Status {
@@ -148,6 +151,9 @@ enum Cmd {
         at: At,
         #[arg(long)]
         json: bool,
+        /// Дождаться конца идущего обновления, показывая его журнал, и вернуть его код
+        #[arg(long, conflicts_with_all = ["json", "resolved"])]
+        follow: bool,
         /// База проверена: вернуть запреты сеансов и разрешить новые обновления
         #[arg(long)]
         resolved: bool,
@@ -288,6 +294,7 @@ fn run(cmd: Cmd) -> Result<u8> {
             plan,
             approve_restructure,
             no_backup,
+            dynamic,
         } => {
             return deploy::deploy(deploy::Request {
                 config: &at.config,
@@ -296,9 +303,11 @@ fn run(cmd: Cmd) -> Result<u8> {
                 plan: plan.as_deref(),
                 approve: approve_restructure,
                 no_backup,
+                dynamic,
             })
         }
-        Cmd::Status { at, json, resolved } => return deploy::status(&at.config, &at.target, json, resolved),
+        Cmd::Status { at, follow: true, .. } => return deploy::join(&at.config, &at.target),
+        Cmd::Status { at, json, resolved, .. } => return deploy::status(&at.config, &at.target, json, resolved),
         Cmd::Bases {
             rac,
             agent,

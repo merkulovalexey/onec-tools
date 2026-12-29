@@ -53,27 +53,119 @@ public static class V8Tool
     public static async Task<FileInfo> Info(string file, CancellationToken stop) =>
         Read<FileInfo>(await Run(new[] { "info", file, "--json" }, null, stop), 0);
 
-    /// <summary>Сравнивает файлы с базой. База не меняется.</summary>
-    public static async Task<Plan> MakePlan(Settings s, IReadOnlyList<string> files, string work, CancellationToken stop)
+    /// <summary>Состояние последнего обновления базы с этой машины.</summary>
+    public sealed class State
     {
-        var names = new List<string>();
-        foreach (var f in files) names.Add((await Info(f, stop)).name);
-        var config = Path.Combine(work, "v8tool.json"); // JSON — допустимый YAML
-        File.WriteAllText(config, new JavaScriptSerializer().Serialize(new
+        public string id = "", step = "", started = "", run_dir = "";
+        public string? finished, error, backup;
+        public int? code;
+        public List<string> installed = new();
+        public bool running, needs_human;
+    }
+
+    /// <summary>Как обновлять: выбор в окне подтверждения.</summary>
+    public sealed class Way
+    {
+        public bool Dynamic, Approve;
+        public int WarnMinutes;
+        public string? CopyTo;
+    }
+
+    /// <summary>Проверенные файлы и план во временном каталоге: обновляется ровно то, что показано.</summary>
+    public sealed class Checked
+    {
+        public string Dir = "";
+        public List<string> Files = new(), Names = new();
+        public Plan Plan = new();
+    }
+
+    /// <summary>Сравнивает файлы с базой. База не меняется.</summary>
+    public static async Task<Checked> MakePlan(Settings s, IReadOnlyList<string> files, string work, CancellationToken stop)
+    {
+        var c = new Checked { Dir = work };
+        foreach (var f in files)
         {
-            platform = new { designer = Path.Combine(s.Platform, "1cv8.exe") },
-            targets = new Dictionary<string, object>
-            {
-                ["base"] = new
-                {
-                    connection = new { server = s.Server, @base = s.Base },
-                    user = s.User == "" ? null : s.User,
-                    files = names,
-                },
-            },
+            c.Files.Add(f);
+            c.Names.Add((await Info(f, stop)).name);
+        }
+        var config = WriteConfig(s, c.Names, work, null);
+        var args = new[] { "plan", "--config", config, "--target", "base", "--json", "--out", Path.Combine(work, "plan.json") }.Concat(files);
+        c.Plan = Read<Plan>(await Run(args, s.Password, stop), 0, 3, 4);
+        return c;
+    }
+
+    /// <summary>Обновляет базу выбранными расширениями и возвращает код v8tool. Идёт в отдельном процессе: закрытие окна его не прерывает.</summary>
+    public static async Task<int> Deploy(Settings s, Checked c, IEnumerable<Item> items, Way way, Action<string> line)
+    {
+        var args = new List<string>
+        {
+            "deploy", "--config", WriteConfig(s, c.Names, c.Dir, way), "--target", "base", "--plan", Path.Combine(c.Dir, "plan.json"),
+        };
+        if (way.Dynamic) args.Add("--dynamic");
+        if (way.Approve) args.Add("--approve-restructure");
+        if (way.CopyTo == null) args.Add("--no-backup");
+        args.AddRange(items.Select(i => c.Files[c.Names.IndexOf(i.name)]));
+        return (await Run(args, s.Password, default, line)).Code;
+    }
+
+    /// <summary>null — обновлений этой базы ещё не было.</summary>
+    public static async Task<State?> Status(Settings s, CancellationToken stop) =>
+        await WithConfig(s, async at =>
+        {
+            var r = await Run(at.Concat(new[] { "--json" }), s.Password, stop);
+            return r.Out.Trim() == "null" ? null : Read<State>(r, 0, 5);
+        });
+
+    /// <summary>Показывает журнал идущего обновления до конца.</summary>
+    public static async Task<int> Follow(Settings s, Action<string> line) =>
+        await WithConfig(s, async at => (await Run(at.Concat(new[] { "--follow" }), s.Password, default, line)).Code);
+
+    /// <summary>Человек проверил базу: вернуть вход пользователям и разрешить новые обновления.</summary>
+    public static async Task Resolve(Settings s) => await WithConfig(s, async at =>
+    {
+        var r = await Run(at.Concat(new[] { "--resolved" }), s.Password, default);
+        if (r.Code != 0) throw new UserError(Clean(r.Err));
+        return 0;
+    });
+
+    static async Task<T> WithConfig<T>(Settings s, Func<string[], Task<T>> work)
+    {
+        var dir = NewDir();
+        try { return await work(new[] { "status", "--target", "base", "--config", WriteConfig(s, new[] { "-" }, dir, new Way()) }); }
+        finally { Delete(dir); }
+    }
+
+    static string WriteConfig(Settings s, IReadOnlyList<string> names, string dir, Way? way)
+    {
+        var platform = Platform.At(s.Platform);
+        var target = new Dictionary<string, object>
+        {
+            ["connection"] = new { server = s.Server, @base = s.Base },
+            ["files"] = names,
+        };
+        if (s.User != "") target["user"] = s.User;
+        if (way != null) target["sessions"] = new
+        {
+            agent = platform.AgentOf(s.Server), open = "terminate", warn_minutes = way.WarnMinutes, message = "Идёт обновление базы",
+        };
+        if (way?.CopyTo != null) target["backup"] = new { dt = way.CopyTo, always = true };
+        var path = Path.Combine(dir, "v8tool.json"); // JSON — допустимый YAML
+        File.WriteAllText(path, new JavaScriptSerializer().Serialize(new
+        {
+            platform = new { designer = platform.Designer, rac = platform.Rac },
+            targets = new Dictionary<string, object> { ["base"] = target },
         }));
-        var args = new[] { "plan", "--config", config, "--target", "base", "--json" }.Concat(files);
-        return Read<Plan>(await Run(args, s.Password, stop), 0, 3, 4);
+        return path;
+    }
+
+    public static string NewDir() =>
+        Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "v8tool-ui-" + Guid.NewGuid().ToString("N"))).FullName;
+
+    public static void Delete(string dir)
+    {
+        try { Directory.Delete(dir, true); }
+        catch (IOException) { } // антивирус ещё держит файл; каталог временный
+        catch (UnauthorizedAccessException) { }
     }
 
     static T Read<T>(Result r, params int[] good)
@@ -90,7 +182,7 @@ public static class V8Tool
 
     struct Result { public int Code; public string Out, Err; }
 
-    static async Task<Result> Run(IEnumerable<string> args, string? password, CancellationToken stop)
+    static async Task<Result> Run(IEnumerable<string> args, string? password, CancellationToken stop, Action<string>? line = null)
     {
         var info = new ProcessStartInfo(Exe, string.Join(" ", args.Select(Quote)))
         {
@@ -106,12 +198,18 @@ public static class V8Tool
         if (!string.IsNullOrEmpty(password)) info.EnvironmentVariables["V8TOOL_PASSWORD"] = password;
         using var p = Process.Start(info);
         using var _ = stop.Register(() => KillTree(p));
-        var stdout = p.StandardOutput.ReadToEndAsync();
-        var stderr = p.StandardError.ReadToEndAsync();
+        var stdout = line == null ? p.StandardOutput.ReadToEndAsync() : Lines(p.StandardOutput, line);
+        var stderr = line == null ? p.StandardError.ReadToEndAsync() : Lines(p.StandardError, line);
         await Task.WhenAll(stdout, stderr);
         await Task.Run(() => p.WaitForExit());
         stop.ThrowIfCancellationRequested();
         return new Result { Code = p.ExitCode, Out = stdout.Result, Err = stderr.Result };
+    }
+
+    static async Task<string> Lines(StreamReader from, Action<string> line)
+    {
+        while (await from.ReadLineAsync() is { } s) line(s);
+        return "";
     }
 
     /// <summary>Вместе с v8tool останавливает запущенный им Конфигуратор. Только для команд, которые не меняют базу.</summary>

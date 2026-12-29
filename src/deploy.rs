@@ -4,9 +4,9 @@
 //! задание, запускает независимый процесс и только показывает его журнал.
 use crate::apply::{inspect, install, Report};
 use crate::cffile::{hex, map, sha256_file, CfFile};
-use crate::config::{ensure_allowed, Config, Hook, Platform, Restructure, Target};
+use crate::config::{ensure_allowed, Backup, Config, Platform, Restructure, Target};
 use crate::meta::Model;
-use crate::platform::{Engine, Failure, Infobase};
+use crate::platform::{Engine, Failure, Infobase, Mode};
 use crate::rac::{Access, Rac};
 use crate::state::{now, write_json, Slot, State};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -48,6 +48,7 @@ struct Job {
     plan: Option<Plan>,
     approve: bool,
     no_backup: bool,
+    dynamic: bool,
 }
 
 /// Проверяет, что все файлы описаны в настройках, и ставит их в порядок установки.
@@ -147,6 +148,7 @@ pub struct Request<'a> {
     pub plan: Option<&'a Path>,
     pub approve: bool,
     pub no_backup: bool,
+    pub dynamic: bool,
 }
 
 pub fn deploy(r: Request) -> Result<u8> {
@@ -157,7 +159,7 @@ pub fn deploy(r: Request) -> Result<u8> {
     let files = ordered(target, r.files)?;
     let hashes = files.iter().map(|f| sha256_file(f)).collect::<Result<Vec<_>>>()?;
     let plan = r.plan.map(|p| read_plan(p, &base, &hashes)).transpose()?;
-    let key = hex(&Sha256::digest(format!("{hashes:?} {} {}", r.approve, r.no_backup)));
+    let key = hex(&Sha256::digest(format!("{hashes:?} {} {} {}", r.approve, r.no_backup, r.dynamic)));
 
     let slot = Slot::open(&base)?;
     let mut lock = slot.try_lock()?;
@@ -216,6 +218,7 @@ pub fn deploy(r: Request) -> Result<u8> {
         plan,
         approve: r.approve,
         no_backup: r.no_backup,
+        dynamic: r.dynamic,
     };
     write_json(&run.join("job.json"), &job)?;
     File::create(run.join("log.txt"))?;
@@ -227,10 +230,16 @@ pub fn deploy(r: Request) -> Result<u8> {
 
 fn read_plan(path: &Path, base: &str, hashes: &[String]) -> Result<Plan> {
     let text = fs::read(path).with_context(|| format!("не прочитать {}", path.display()))?;
-    let plan: Plan = serde_json::from_slice(&text).with_context(|| path.display().to_string())?;
+    let mut plan: Plan = serde_json::from_slice(&text).with_context(|| path.display().to_string())?;
     ensure!(plan.format == FORMAT, "план другого формата: {}", plan.format);
     ensure!(plan.base == base, "план составлен для базы {}, а не {base}", plan.base);
-    ensure!(plan.items.iter().map(|i| &i.sha256).eq(hashes), "план составлен для других файлов");
+    // Обновить можно и часть того, что показано в плане.
+    let find = |h: &String| plan.items.iter().find(|i| i.sha256 == *h).cloned();
+    plan.items = hashes
+        .iter()
+        .map(find)
+        .collect::<Option<_>>()
+        .context("план составлен для других файлов")?;
     Ok(plan)
 }
 
@@ -319,6 +328,10 @@ impl Worker {
             return Ok(());
         }
         let structural = changed.iter().any(|(_, _, r)| !r.structural.is_empty());
+        ensure!(
+            !structural || !job.dynamic,
+            "структура БД может измениться, динамически так не обновить: нужно обновление с завершением сеансов. База не изменена"
+        );
         let consent = |s: &str| Err(Failure::consent(anyhow!("{s}. База не изменена")).into());
         if structural && target.restructure == Restructure::Deny {
             return consent("структура БД может измениться, а настройки это запрещают (restructure: deny)");
@@ -327,15 +340,24 @@ impl Worker {
             return consent("структура БД может измениться: проверьте план и повторите с --plan и --approve-restructure");
         }
         let restructure = target.restructure == Restructure::Allow || (job.approve && target.restructure == Restructure::Ask);
-        let backup = (structural && !job.no_backup).then_some(target.backup.as_ref());
+        let mode = match (job.dynamic, restructure) {
+            (true, _) => Mode::Dynamic,
+            (_, true) => Mode::Restructure,
+            _ => Mode::Plain,
+        };
         ensure!(
-            backup != Some(None),
-            "структура БД может измениться, а обработчик backup не задан. Задайте его или повторите с --no-backup"
+            !structural || job.no_backup || target.backup.is_some(),
+            "структура БД может измениться, а копия базы (backup) не настроена. Настройте её или повторите с --no-backup"
         );
+        let mut backup = target.backup.as_ref().filter(|b| !job.no_backup && (structural || b.always));
+        if job.dynamic && backup.is_some_and(|b| b.dt.is_some()) {
+            println!("Выгрузка в .dt пропущена: она требует монопольного доступа, а обновление идёт без завершения сеансов");
+            backup = None;
+        }
         let names: Vec<_> = changed.iter().map(|(_, _, r)| r.name.as_str()).collect();
-        let hook = |h: &Hook| hook(h, job, run, &names.join("\n"), structural);
+        let hook = |command: &str| hook(command, job, run, &names.join("\n"), structural);
 
-        if let Some((rac, access)) = &rac {
+        if let Some((rac, access)) = rac.as_ref().filter(|_| !job.dynamic) {
             rac.ensure_free()?;
             self.state.access = Some(access.clone());
             self.step("Запрет сеансов и регламентных заданий")?;
@@ -350,18 +372,22 @@ impl Worker {
             }
         }
         let mut result = Ok(());
-        if let Some(Some(h)) = backup {
+        if let Some(b) = backup {
             self.step("Копия базы")?;
-            result = hook(h).context("копия не сделана, база не изменена");
+            result = match &b.command {
+                Some(c) => hook(c),
+                None => self.dump(&ib, b),
+            }
+            .context("копия не сделана, база не изменена");
         }
         if result.is_ok() {
             self.state.touched = true;
-            result = self.install(&ib, run, &changed, restructure);
+            result = self.install(&ib, run, &changed, mode);
         }
         if result.is_ok() {
             for h in &target.after {
                 self.step("Действия после обновления")?;
-                if let Err(e) = hook(h) {
+                if let Err(e) = hook(&h.command) {
                     println!("{e:#}");
                     result = Err(Failure {
                         code: Failure::UNFINISHED,
@@ -374,7 +400,19 @@ impl Worker {
         self.unlock(result, rac.take().map(|(r, _)| r).as_ref())
     }
 
-    fn install(&mut self, ib: &Infobase, run: &Path, changed: &[(usize, &PathBuf, Report)], restructure: bool) -> Result<()> {
+    fn dump(&mut self, ib: &Infobase, b: &Backup) -> Result<()> {
+        let dir = b.dt.as_ref().context("backup.dt не задан")?;
+        fs::create_dir_all(dir).with_context(|| format!("не создать {}", dir.display()))?;
+        // Полное имя базы бывает путём: для файла берём последнюю часть.
+        let name = self.state.base.rsplit(['\\', '/']).next().unwrap_or_default();
+        let to = dir.join(format!("{name}-{}.dt", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        ib.dump(&to)?;
+        println!("Копия: {}, {} МБ", to.display(), fs::metadata(&to)?.len().div_ceil(1 << 20));
+        self.state.backup = Some(to);
+        Ok(())
+    }
+
+    fn install(&mut self, ib: &Infobase, run: &Path, changed: &[(usize, &PathBuf, Report)], mode: Mode) -> Result<()> {
         for (i, file, seen) in changed {
             self.step(&format!("Установка: {}", seen.name))?;
             let dir = run.join(format!("install-{i}"));
@@ -385,7 +423,7 @@ impl Worker {
                     "{}: база изменилась во время обновления",
                     seen.name
                 );
-                install(ib, &report, file, before.as_deref(), &dir, restructure)
+                install(ib, &report, file, before.as_deref(), &dir, mode)
             });
             if let Err(e) = done {
                 if !self.state.installed.is_empty() {
@@ -425,9 +463,9 @@ impl Worker {
     }
 }
 
-fn hook(h: &Hook, job: &Job, run: &Path, names: &str, structural: bool) -> Result<()> {
-    println!("$ {}", h.command);
-    let status = detach::shell(&h.command)
+fn hook(command: &str, job: &Job, run: &Path, names: &str, structural: bool) -> Result<()> {
+    println!("$ {command}");
+    let status = detach::shell(command)
         .current_dir(&job.home)
         .env("V8TOOL_TARGET", &job.name)
         .env("V8TOOL_CONNECTION", job.target.name())
@@ -437,7 +475,7 @@ fn hook(h: &Hook, job: &Job, run: &Path, names: &str, structural: bool) -> Resul
         .stdin(Stdio::null())
         .status()
         .with_context(|| format!("не запустить обработчик в {}", job.home.display()))?;
-    ensure!(status.success(), "обработчик «{}» завершился с ошибкой: {status}", h.command);
+    ensure!(status.success(), "обработчик «{command}» завершился с ошибкой: {status}");
     Ok(())
 }
 
@@ -492,6 +530,14 @@ fn prune(slot: &Slot) -> Result<()> {
         fs::remove_dir_all(old)?;
     }
     Ok(())
+}
+
+/// Показывает журнал идущего обновления до конца или журнал последнего. Код — как у самого обновления.
+pub fn join(config: &Path, name: &str) -> Result<u8> {
+    let config = Config::load(config)?;
+    let slot = Slot::open(&config.target(name)?.name())?;
+    let s = slot.state()?.context("обновлений этой базы с этой машины не было")?;
+    follow(&slot, &s.id)
 }
 
 pub fn status(config: &Path, name: &str, json: bool, resolved: bool) -> Result<u8> {

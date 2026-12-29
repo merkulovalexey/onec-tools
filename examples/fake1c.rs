@@ -66,6 +66,7 @@ fn ibcmd(ib: &Ib, a: &[&str]) -> i32 {
     match a {
         ["--version", ..] => println!("8.3.27.1"),
         ["infobase", "create", ..] => {}
+        ["infobase", "dump", ..] => return dump(ib, last),
         ["config", "extension", "list", ..] if ib.flag("main.cfe") => println!("name : \"Тест\""),
         ["config", "extension", "list", ..] => {}
         ["config", "extension", "delete", ..] => return ib.delete(),
@@ -89,6 +90,14 @@ fn ibcmd(ib: &Ib, a: &[&str]) -> i32 {
         _ => return 1,
     }
     0
+}
+
+fn dump(ib: &Ib, to: &str) -> i32 {
+    fs::write(to, "часть").unwrap();
+    if ib.flag("fail-dump") {
+        return 1;
+    }
+    ib.copy("db.cfe", to)
 }
 
 /// Структуру меняет без вопросов, журнал пишет в файл `/Out`, на флаг `hang` зависает.
@@ -115,6 +124,9 @@ fn designer(ib: &Ib, a: &[&str]) -> i32 {
     if ib.flag("hang") {
         sleep(Duration::from_secs(30));
     }
+    if let Some(to) = value("/DumpIB") {
+        return dump(ib, to);
+    }
     if let Some(to) = value("/DumpDBCfg") {
         return ib.copy("db.cfe", to);
     }
@@ -131,6 +143,15 @@ fn designer(ib: &Ib, a: &[&str]) -> i32 {
     } else if a.contains(&"/UpdateDBCfg") {
         if ib.flag("fail-apply") {
             out("Ошибка блокировки");
+            return 1;
+        }
+        // Динамическое обновление сеансы не мешают, а флаг `static` делает его невозможным.
+        let busy = !fs::read_to_string(ib.at("sessions")).unwrap_or_default().is_empty();
+        if busy && a.contains(&"-Dynamic+") && ib.flag("static") {
+            return 0;
+        }
+        if busy && !a.contains(&"-Dynamic+") {
+            out("Ошибка исключительной блокировки информационной базы");
             return 1;
         }
         return ib.update();

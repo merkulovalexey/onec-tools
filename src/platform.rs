@@ -135,6 +135,23 @@ impl Infobase {
         Ok(decode(&o.stdout, self.engine).trim().to_string())
     }
 
+    /// Выгружает базу целиком в `.dt`. Без ограничения по времени: оно зависит от размера базы.
+    pub fn dump(&self, to: &Path) -> Result<()> {
+        let path = to.to_str().context("путь не в UTF-8")?;
+        let words: &[&str] = match self.engine {
+            Engine::Ibcmd => &["infobase", "dump"],
+            Engine::Designer => &["/DumpIB"],
+        };
+        let done = self.run(words, &[path.into()], None).and_then(|r| r.check(words));
+        let size = fs::metadata(to).map_or(0, |m| m.len());
+        if done.is_err() || size == 0 {
+            _ = fs::remove_file(to); // неполную выгрузку нельзя принять за копию
+        }
+        done?;
+        ensure!(size > 0, "платформа не создала {path}");
+        Ok(())
+    }
+
     pub fn ok(&self, words: &[&str], args: &[String]) -> Result<String> {
         let r = self.run(words, args, Some(self.timeout))?;
         r.check(words)?;
@@ -148,6 +165,17 @@ impl Run {
         ensure!(self.code == Some(0), "{}: {code}\n{}", words.join(" "), self.output);
         Ok(())
     }
+}
+
+/// Как применять изменения к базе.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Структура БД меняться не должна. Нужен монопольный доступ.
+    Plain,
+    /// Структуру БД менять разрешено. Нужен монопольный доступ.
+    Restructure,
+    /// Не закрывая сеансы: они работают на прежней конфигурации, пока пользователь не войдёт заново.
+    Dynamic,
 }
 
 /// Что обновляем: основную конфигурацию или расширение с этим именем.
@@ -214,15 +242,17 @@ impl Target<'_> {
     }
 
     /// Обновляет конфигурацию БД. Без ограничения по времени: прерывать реструктуризацию нельзя.
-    /// Динамическое обновление запрещено: при нём открытые сеансы остаются на старой конфигурации.
-    pub fn update(&self, restructure: bool) -> Result<String> {
-        let (words, args): (&[&str], _) = match self.ib.engine {
-            Engine::Ibcmd if restructure => (&["config", "apply"], self.args(&["--dynamic=disable", "--force"])),
-            Engine::Ibcmd => (&["config", "apply"], self.args(&["--dynamic=disable"])),
-            Engine::Designer => (&["/UpdateDBCfg"], self.args(&["-Dynamic-"])),
+    pub fn update(&self, mode: Mode) -> Result<String> {
+        let (words, args): (&[&str], &[&str]) = match (self.ib.engine, mode) {
+            (Engine::Ibcmd, Mode::Plain) => (&["config", "apply"], &["--dynamic=disable"]),
+            (Engine::Ibcmd, Mode::Restructure) => (&["config", "apply"], &["--dynamic=disable", "--force"]),
+            (Engine::Ibcmd, Mode::Dynamic) => (&["config", "apply"], &["--dynamic=force"]),
+            // Если динамически нельзя и открыты сеансы, Конфигуратор ничего не меняет, но код возвращает 0.
+            (Engine::Designer, Mode::Dynamic) => (&["/UpdateDBCfg"], &["-Dynamic+"]),
+            (Engine::Designer, _) => (&["/UpdateDBCfg"], &["-Dynamic-"]),
         };
-        let r = self.ib.run(words, &args, None)?;
-        if self.ib.engine == Engine::Ibcmd && r.code == Some(DECLINED) && !restructure {
+        let r = self.ib.run(words, &self.args(args), None)?;
+        if self.ib.engine == Engine::Ibcmd && r.code == Some(DECLINED) && mode != Mode::Restructure {
             return Err(Failure::consent(anyhow!("платформа просит согласия на изменение структуры БД\n{}", r.output)).into());
         }
         r.check(words)?;

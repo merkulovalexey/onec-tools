@@ -35,6 +35,10 @@ public sealed class Platform
             .ToList();
     }
 
+    /// <summary>Платформа из настроек, даже если её каталог нестандартный.</summary>
+    public static Platform At(string bin) =>
+        Find().FirstOrDefault(p => p.Bin.Equals(bin, StringComparison.OrdinalIgnoreCase)) ?? new Platform { Bin = bin };
+
     static Dictionary<string, string> Agents()
     {
         var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

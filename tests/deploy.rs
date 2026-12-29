@@ -350,3 +350,109 @@ fn bases_are_listed_through_a_temporary_ras() {
     let (code, out) = l.run(&["bases"]);
     assert!(code == 2 && out.contains("ras завершился"), "{out}");
 }
+
+#[test]
+fn whole_base_is_dumped_before_the_update() {
+    let l = Lab::new("deploy-dt", "");
+    let settings = |always| {
+        l.settings(&format!(
+            "{SERVER}    sessions: {{ agent: 'srv:1540' }}\n    backup: {{ dt: '{}', always: {always} }}\n",
+            l.path("копии")
+        ))
+    };
+    let dumps = || fs::read_dir(l.path("копии")).map_or(0, |d| d.count());
+    settings(true);
+    l.0.flag("fail-dump");
+    let (code, out) = l.deploy(&[]);
+    assert!(
+        code == 2 && out.contains("копия не сделана") && !l.0.log().contains("/LoadCfg") && l.free(),
+        "{out}"
+    );
+    assert_eq!(dumps(), 0, "неполная выгрузка осталась");
+    l.0.unflag("fail-dump");
+    let (code, out) = l.deploy(&[]);
+    assert!(code == 0 && l.0.holds("b.cfe") && l.free(), "{out}");
+    // Копия снята до загрузки, при запрещённых сеансах.
+    let copy = l.status()["backup"].as_str().unwrap().to_string();
+    assert_eq!(fs::read(&copy).unwrap(), fs::read(l.path("a.cfe")).unwrap());
+    let log = l.0.log();
+    let dump = log.lines().rfind(|x| x.contains("/DumpIB")).unwrap();
+    assert!(dump.contains("/UC"), "{dump}");
+    // Структура не меняется: без always копия не нужна, а --no-backup сильнее always.
+    for (always, more) in [(false, &[][..]), (true, &["--no-backup"][..])] {
+        l.0.put("a.cfe", "main.cfe");
+        l.0.put("a.cfe", "db.cfe");
+        settings(always);
+        assert_eq!(l.deploy(more).0, 0);
+        assert_eq!(dumps(), 1);
+    }
+}
+
+#[test]
+fn part_of_a_plan_can_be_installed() {
+    let l = Lab::file("deploy-part", "");
+    let (code, out) = l.run(&["plan", "--target", "t", "b.cfe", "--out", "plan.json"]);
+    assert_eq!(code, 3, "{out}");
+    // Второе расширение из плана в обновление не берём.
+    let mut plan: Value = serde_json::from_str(&l.0 .0.read("plan.json")).unwrap();
+    let mut other = plan["items"][0].clone();
+    other["name"] = "Другое".into();
+    other["sha256"] = "00".into();
+    other["installed"] = "00".into();
+    plan["items"].as_array_mut().unwrap().insert(0, other);
+    fs::write(l.path("plan.json"), plan.to_string()).unwrap();
+    let (code, out) = l.deploy(&["--plan", "plan.json"]);
+    assert!(code == 0 && l.0.holds("b.cfe"), "{out}");
+}
+
+#[test]
+fn running_update_can_be_followed() {
+    let l = Lab::file("deploy-follow", "");
+    assert_eq!(l.run(&["status", "--target", "t", "--follow"]).0, 2);
+    l.0.flag("wait");
+    l.0.flag("lose");
+    let first = l.spawn();
+    l.wait("установка", |s| s["touched"] == true);
+    let (code, out) = std::thread::scope(|s| {
+        let follow = s.spawn(|| l.run(&["status", "--target", "t", "--follow"]));
+        sleep(Duration::from_millis(400));
+        l.0.unflag("wait");
+        follow.join().unwrap()
+    });
+    assert_eq!(first.wait_with_output().unwrap().status.code(), Some(code));
+    assert!(code == 2 && out.contains("[") && out.contains("прежняя конфигурация"), "{out}");
+}
+
+#[test]
+fn dynamic_update_leaves_sessions_alone() {
+    let l = Lab::new(
+        "deploy-dynamic",
+        &format!("{SERVER}    sessions: {{ ras: h }}\n    backup: {{ dt: '/нет/такого', always: true }}\n"),
+    );
+    let session = "session : s1\nuser-name : Иванов\n";
+    fs::write(l.path("ib/sessions"), session).unwrap();
+    // Платформа не смогла обновить динамически: открытые сеансы остаются, конфигурация прежняя.
+    l.0.flag("static");
+    let (code, out) = l.deploy(&["--dynamic"]);
+    assert!(
+        code == 2 && out.contains("не смогла") && out.contains("прежняя") && l.0.holds("a.cfe"),
+        "{out}"
+    );
+    l.0.unflag("static");
+    let (code, out) = l.deploy(&["--dynamic"]);
+    assert!(code == 0 && l.0.holds("b.cfe") && out.contains("пропущена"), "{out}");
+    assert_eq!(fs::read_to_string(l.path("ib/sessions")).unwrap(), session);
+    let log = l.0.log();
+    assert!(
+        l.free() && !log.contains("infobase update") && !log.contains("session terminate"),
+        "{log}"
+    );
+    // Меняется структура: отказ до загрузки в базу.
+    l.0.put("a.cfe", "main.cfe");
+    l.0.put("a.cfe", "db.cfe");
+    l.0.edit(CATALOG, "Товары", "Товары2");
+    let before = l.0.log().matches("/LoadCfg").count();
+    let (code, out) = l.deploy(&["--dynamic"]);
+    assert!(code == 2 && out.contains("динамически") && l.0.holds("a.cfe"), "{out}");
+    assert_eq!(l.0.log().matches("/LoadCfg").count(), before);
+}

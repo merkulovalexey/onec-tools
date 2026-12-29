@@ -9,14 +9,22 @@ using System.Windows.Forms;
 
 namespace V8ToolUi;
 
-/// <summary>Показывает, чем релиз отличается от базы. Базу не меняет.</summary>
+/// <summary>Показывает, чем релиз отличается от базы, и обновляет её после подтверждения в <see cref="UpdateForm"/>.</summary>
 sealed class MainForm : Form
 {
     Settings settings = new();
     /// <summary>Файлы, выбранные с диска; null — берём релиз из списка.</summary>
     string[]? local;
     CancellationTokenSource? running;
-    V8Tool.Plan? plan;
+    V8Tool.Checked? plan;
+    /// <summary>Идёт обновление базы: его нельзя отменить.</summary>
+    bool updating;
+    /// <summary>Список заполняет программа, а не пользователь.</summary>
+    bool filling;
+
+    static readonly Color GoodBack = Color.FromArgb(217, 240, 221), GoodFore = Color.FromArgb(15, 81, 50);
+    static readonly Color WarnBack = Color.FromArgb(255, 243, 205), WarnFore = Color.FromArgb(102, 77, 3);
+    static readonly Color BadBack = Color.FromArgb(253, 226, 226), BadFore = Color.FromArgb(130, 20, 20);
 
     readonly Label target = Ui.Wide(new Label { AutoEllipsis = true, Height = 20, TextAlign = ContentAlignment.MiddleLeft });
     readonly ComboBox release = Ui.Wide(new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList });
@@ -25,7 +33,8 @@ sealed class MainForm : Form
     readonly TreeView details = new() { Dock = DockStyle.Fill, ShowNodeToolTips = true };
     readonly ProgressBar bar = new() { Width = 160, Visible = false, Anchor = AnchorStyles.Right };
     readonly Label status = new() { AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
-    readonly Button setup, refresh, open, check, cancel;
+    readonly TextBox log = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Visible = false, BackColor = SystemColors.Window };
+    readonly Button setup, refresh, open, check, update, resolve, cancel;
 
     public MainForm()
     {
@@ -36,6 +45,9 @@ sealed class MainForm : Form
         refresh = Ui.Button("Обновить список", async (_, _) => await LoadReleases());
         open = Ui.Button("Файлы с диска…", (_, _) => PickFiles());
         check = Ui.Button("Проверить", async (_, _) => await Check());
+        update = Ui.Button("Обновить…", async (_, _) => await UpdateBase());
+        resolve = Ui.Button("База проверена…", async (_, _) => await Resolve());
+        resolve.Visible = false;
         cancel = Ui.Button("Отмена", (_, _) => running?.Cancel());
         cancel.Enabled = false;
         release.SelectedIndexChanged += (_, _) => Forget();
@@ -58,20 +70,27 @@ sealed class MainForm : Form
         items.Columns.Add("В релизе", 110);
         items.Columns.Add("Отличий", 80);
         items.Columns.Add("Структура БД", 220);
+        items.CheckBoxes = true;
         items.SelectedIndexChanged += (_, _) => ShowDetails();
+        items.ItemChecked += (_, e) => Remember(e.Item);
         var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(780, 360), SplitterDistance = 110 };
         split.Panel1.Controls.Add(items);
         split.Panel2.Controls.Add(details);
+        split.Panel2.Controls.Add(log);
 
-        var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4 };
+        var bottom = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 6 };
+        bottom.ColumnStyles.Add(new ColumnStyle());
+        bottom.ColumnStyles.Add(new ColumnStyle());
         bottom.ColumnStyles.Add(new ColumnStyle());
         bottom.ColumnStyles.Add(new ColumnStyle());
         bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         bottom.ColumnStyles.Add(new ColumnStyle());
         bottom.Controls.Add(check, 0, 0);
-        bottom.Controls.Add(cancel, 1, 0);
-        bottom.Controls.Add(status, 2, 0);
-        bottom.Controls.Add(bar, 3, 0);
+        bottom.Controls.Add(update, 1, 0);
+        bottom.Controls.Add(resolve, 2, 0);
+        bottom.Controls.Add(cancel, 3, 0);
+        bottom.Controls.Add(status, 4, 0);
+        bottom.Controls.Add(bar, 5, 0);
 
         var all = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), ColumnCount = 1, RowCount = 4 };
         all.RowStyles.Add(new RowStyle());
@@ -86,7 +105,16 @@ sealed class MainForm : Form
 
         Forget();
         Shown += async (_, _) => await Start();
-        FormClosing += (_, _) => running?.Cancel();
+        FormClosing += (_, e) =>
+        {
+            if (updating && MessageBox.Show(this, "Обновление базы продолжится и без окна. Чтобы увидеть его ход, откройте программу снова.\n\nЗакрыть окно?",
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2) != DialogResult.Yes) e.Cancel = true;
+        };
+        FormClosed += (_, _) =>
+        {
+            running?.Cancel();
+            if (!updating) DropPlan(); // начатое обновление может ещё копировать файлы
+        };
     }
 
     async Task Start()
@@ -104,7 +132,13 @@ sealed class MainForm : Form
         }
         ShowTarget();
         if (!settings.BaseReady) await OpenSettings();
-        else if (settings.GitLabReady) await LoadReleases();
+        else await Open();
+    }
+
+    async Task Open()
+    {
+        if (settings.GitLabReady) await LoadReleases();
+        if (settings.BaseReady) await ShowLast();
     }
 
     void ShowTarget() => target.Text = !settings.BaseReady
@@ -117,7 +151,7 @@ sealed class MainForm : Form
             if (f.ShowDialog(this) != DialogResult.OK) return;
         ShowTarget();
         Forget();
-        if (settings.GitLabReady) await LoadReleases();
+        await Open();
     }
 
     async Task LoadReleases()
@@ -160,8 +194,7 @@ sealed class MainForm : Form
         Forget();
         await Busy("", async stop =>
         {
-            var work = Path.Combine(Path.GetTempPath(), "v8tool-ui-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(work);
+            var work = V8Tool.NewDir();
             try
             {
                 IReadOnlyList<string> files = local!;
@@ -175,24 +208,124 @@ sealed class MainForm : Form
                 bar.Style = ProgressBarStyle.Marquee;
                 status.Text = "Сравниваю с базой. Сама база не меняется";
                 plan = await V8Tool.MakePlan(settings, files, work, stop);
-                ShowPlan(plan);
+                ShowPlan(plan.Plan);
                 status.Text = "Проверено в " + DateTime.Now.ToString("HH:mm");
             }
             finally
             {
-                try { Directory.Delete(work, true); }
-                catch (IOException) { } // антивирус ещё держит файл; каталог временный
-                catch (UnauthorizedAccessException) { }
+                if (plan == null) V8Tool.Delete(work);
             }
+        });
+    }
+
+    /// <summary>Отмеченные расширения, которые отличаются от базы.</summary>
+    List<V8Tool.Item> Chosen() =>
+        items.CheckedItems.Cast<ListViewItem>().Select(x => (V8Tool.Item)x.Tag).Where(i => !i.Same).ToList();
+
+    async Task UpdateBase()
+    {
+        var chosen = Chosen();
+        if (plan is not { } p || chosen.Count == 0) return;
+        V8Tool.Way way;
+        using (var f = new UpdateForm(settings, p.Plan.@base, chosen))
+        {
+            if (f.ShowDialog(this) != DialogResult.OK) return;
+            way = f.Way;
+        }
+        V8Tool.State? before = null;
+        await Watch(async () =>
+        {
+            before = await V8Tool.Status(settings, default);
+            return await V8Tool.Deploy(settings, p, chosen, way, Line);
+        }, () => before?.id);
+    }
+
+    /// <summary>Показывает ход обновления и его итог.</summary>
+    async Task Watch(Func<Task<int>> work, Func<string?>? previous = null)
+    {
+        updating = true;
+        try
+        {
+            await Busy("Обновляю базу…", async _ =>
+            {
+                log.Clear();
+                log.Visible = true;
+                details.Visible = false;
+                Say("Идёт обновление. Прервать его нельзя, а окно можно закрыть: обновление продолжится.", SystemColors.Info, SystemColors.InfoText);
+                var code = await work();
+                DropPlan();
+                items.Items.Clear();
+                status.Text = "";
+                var last = await V8Tool.Status(settings, default);
+                // Отказ до начала обновления: состояние осталось от прошлого раза.
+                if (last != null && !last.needs_human && last.id == previous?.Invoke()) last = null;
+                ShowResult(code, last);
+            });
+        }
+        finally { updating = false; }
+    }
+
+    void Line(string s)
+    {
+        if (IsDisposed) return;
+        log.AppendText(s + Environment.NewLine);
+        if (s.StartsWith("[") && s.Contains("] ")) status.Text = s.Substring(s.IndexOf("] ") + 2) + "…";
+    }
+
+    void ShowResult(int code, V8Tool.State? s)
+    {
+        resolve.Visible = s?.needs_human == true;
+        var done = s == null || s.installed.Count == 0 ? "" : " Успели обновиться: " + string.Join(", ", s.installed) + ".";
+        var copy = s?.backup == null ? "" : " Копия: " + s.backup;
+        if (code == 0) Say("База обновлена." + copy, GoodBack, GoodFore);
+        else if (resolve.Visible) NeedsHuman(code);
+        else if (code == 6) Say("База обновлена, но завершающие действия не выполнены: причина в журнале ниже." + copy, WarnBack, WarnFore);
+        else Say((done == "" ? "Обновление не прошло, база не изменилась." : "Обновление не завершено." + done) + " Причина в журнале ниже.", BadBack, BadFore);
+    }
+
+    void NeedsHuman(int? code) => Say(
+        code == 6 ? "База обновлена, но вход пользователям не возвращён. Причина в журнале ниже; затем нажмите «База проверена»."
+            : "Обновление прервалось, состояние базы неизвестно. Вход пользователям может быть закрыт. Проверьте базу в Конфигураторе, затем нажмите «База проверена».",
+        BadBack, BadFore);
+
+    /// <summary>Обновление могло начаться в прошлом окне: подключается к нему или напоминает о сбое.</summary>
+    async Task ShowLast()
+    {
+        V8Tool.State? last = null;
+        await Busy("", async stop => last = await V8Tool.Status(settings, stop));
+        resolve.Visible = last is { needs_human: true };
+        if (last == null) return;
+        if (last.running) await Watch(() => V8Tool.Follow(settings, Line));
+        else if (last.needs_human)
+        {
+            NeedsHuman(last.code);
+            log.Text = $"Обновление {last.id}, шаг «{last.step}»\r\n{last.error?.Replace("\n", "\r\n")}\r\nПрежние конфигурации: {last.run_dir}";
+            log.Visible = true;
+            details.Visible = false;
+        }
+    }
+
+    async Task Resolve()
+    {
+        if (MessageBox.Show(this, $"Вы проверили базу {settings.Server}\\{settings.Base}, и она работает?\n\nВход пользователям и регламентные задания станут такими, какими были до обновления.",
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        await Busy("Возвращаю вход пользователям…", async _ =>
+        {
+            await V8Tool.Resolve(settings);
+            resolve.Visible = false;
+            Forget();
+            status.Text = "Готово";
         });
     }
 
     async Task Busy(string text, Func<CancellationToken, Task> work)
     {
         if (running != null) return;
-        var controls = new Control[] { setup, refresh, open, check, release };
+        var controls = new Control[] { setup, refresh, open, check, release, resolve, items };
         foreach (var c in controls) c.Enabled = false;
-        cancel.Enabled = bar.Visible = true;
+        update.Enabled = false;
+        cancel.Enabled = !updating;
+        bar.Visible = true;
         bar.Value = 0;
         bar.Style = ProgressBarStyle.Marquee;
         status.Text = text;
@@ -212,6 +345,7 @@ sealed class MainForm : Form
             {
                 foreach (var c in controls) c.Enabled = true;
                 cancel.Enabled = bar.Visible = false;
+                update.Enabled = plan != null && Chosen().Count > 0;
             }
         }
     }
@@ -219,10 +353,19 @@ sealed class MainForm : Form
     /// <summary>План относится к одной базе и одному релизу: при смене любого из них он больше не показывается.</summary>
     void Forget()
     {
-        plan = null;
+        DropPlan();
         items.Items.Clear();
         details.Nodes.Clear();
+        log.Visible = false;
+        details.Visible = true;
+        update.Enabled = false;
         Say("Нажмите «Проверить», чтобы увидеть, что изменится в базе. Сама база при этом не меняется.", SystemColors.Info, SystemColors.InfoText);
+    }
+
+    void DropPlan()
+    {
+        if (plan != null) V8Tool.Delete(plan.Dir);
+        plan = null;
     }
 
     void Say(string text, Color back, Color fore)
@@ -234,12 +377,7 @@ sealed class MainForm : Form
 
     void ShowPlan(V8Tool.Plan p)
     {
-        var lost = p.items.Sum(i => i.lost.Count);
-        if (lost > 0) Say($"Пропадут данные: {lost}. Посмотрите список ниже и убедитесь, что они не нужны.", Color.FromArgb(253, 226, 226), Color.FromArgb(130, 20, 20));
-        else if (p.code == 4) Say("Может измениться структура базы. Удаляемых данных не найдено, но сужение типа реквизита так не распознать.", Color.FromArgb(255, 243, 205), Color.FromArgb(102, 77, 3));
-        else if (p.code == 3) Say("Есть отличия, структура базы не меняется.", Color.FromArgb(217, 240, 221), Color.FromArgb(15, 81, 50));
-        else Say("База уже обновлена: отличий нет.", Color.FromArgb(217, 240, 221), Color.FromArgb(15, 81, 50));
-
+        filling = true;
         foreach (var i in p.items)
         {
             var structure = i.lost.Count > 0 ? $"пропадут данные: {i.lost.Count}"
@@ -252,9 +390,38 @@ sealed class MainForm : Form
                 i.new_version ?? "без версии",
                 i.installed == null ? "" : i.changes.Count.ToString(),
                 structure,
-            }) { Tag = i });
+            }) { Tag = i, Checked = !i.Same && !settings.Skipped.Contains(SkipKey(i)) });
         }
-        if (items.Items.Count > 0) items.Items[0].Selected = true;
+        filling = false;
+        var first = items.Items.Cast<ListViewItem>().OrderByDescending(x => x.Checked).FirstOrDefault();
+        if (first != null) first.Selected = true;
+        ShowVerdict();
+    }
+
+    string SkipKey(V8Tool.Item i) => $@"{settings.Server}\{settings.Base}|{i.name}";
+
+    /// <summary>Снятая галочка запоминается: ненужное расширение не придётся исключать каждый раз.</summary>
+    void Remember(ListViewItem row)
+    {
+        if (filling || row.Tag is not V8Tool.Item i) return;
+        settings.Skipped.Remove(SkipKey(i));
+        if (!row.Checked && !i.Same) settings.Skipped.Add(SkipKey(i));
+        try { settings.Save(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Ui.Error(this, e); }
+        ShowVerdict();
+    }
+
+    void ShowVerdict()
+    {
+        if (plan == null) return;
+        var chosen = Chosen();
+        var lost = chosen.Sum(i => i.lost.Count);
+        if (plan.Plan.items.All(i => i.Same)) Say("База уже обновлена: отличий нет.", GoodBack, GoodFore);
+        else if (chosen.Count == 0) Say("Отметьте расширения, которые нужно обновить.", SystemColors.Info, SystemColors.InfoText);
+        else if (lost > 0) Say($"Пропадут данные: {lost}. Посмотрите список ниже и убедитесь, что они не нужны.", BadBack, BadFore);
+        else if (chosen.Any(i => i.structural.Count > 0)) Say("Может измениться структура базы. Удаляемых данных не найдено, но сужение типа реквизита так не распознать.", WarnBack, WarnFore);
+        else Say("Есть отличия, структура базы не меняется: можно обновить без остановки работы.", GoodBack, GoodFore);
+        update.Enabled = running == null && chosen.Count > 0;
     }
 
     void ShowDetails()

@@ -5,7 +5,7 @@
 use crate::cffile::{map, plain, sha256_file, CfFile};
 use crate::compare::{compare, Changes};
 use crate::meta::{object_id, Model};
-use crate::platform::{Engine, Failure, Infobase, Target};
+use crate::platform::{Engine, Failure, Infobase, Mode, Target};
 use crate::{config, dir, scan};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -286,12 +286,12 @@ pub fn inspect(ib: &Infobase, file: &Path, dir: &Path) -> Result<(Report, Option
 }
 
 /// Загружает файл и обновляет базу. Ошибка с кодом `UNKNOWN` значит, что откат не подтверждён.
-pub fn install(ib: &Infobase, report: &Report, file: &Path, before: Option<&Path>, dir: &Path, restructure: bool) -> Result<()> {
+pub fn install(ib: &Infobase, report: &Report, file: &Path, before: Option<&Path>, dir: &Path, mode: Mode) -> Result<()> {
     let target = Target {
         ib,
         extension: report.extension.then(|| report.name.clone()),
     };
-    let Err(e) = update(&target, file, dir, restructure) else {
+    let Err(e) = update(&target, file, dir, mode) else {
         println!("{}: конфигурация БД обновлена и совпадает с файлом", report.name);
         return Ok(());
     };
@@ -343,7 +343,8 @@ pub fn apply(file: &Path, backup: &Path, opt: Options) -> Result<()> {
              и повторите с --restructure. База не изменена"
         )));
     }
-    if let Err(e) = install(&ib, &report, &file, before, &dir, opt.restructure) {
+    let mode = if opt.restructure { Mode::Restructure } else { Mode::Plain };
+    if let Err(e) = install(&ib, &report, &file, before, &dir, mode) {
         if Failure::code_of(&e) != Failure::UNKNOWN {
             discard(before)?;
         }
@@ -363,12 +364,17 @@ fn discard(before: Option<&Path>) -> Result<()> {
     Ok(before.map_or(Ok(()), fs::remove_file)?)
 }
 
-fn update(target: &Target, file: &Path, dir: &Path, restructure: bool) -> Result<()> {
+fn update(target: &Target, file: &Path, dir: &Path, mode: Mode) -> Result<()> {
     target.load(file)?;
-    println!("{}", target.update(restructure)?);
+    println!("{}", target.update(mode)?);
     let after = dir.join("after").with_extension(target.suffix());
     target.save(true, &after)?;
     let left = compare_files(file, &after)?;
+    // Конфигуратор в этом случае сообщает об успехе, хотя базу не обновил.
+    ensure!(
+        left.is_empty() || mode != Mode::Dynamic,
+        "платформа не смогла обновить базу динамически: нужно обновление с завершением сеансов"
+    );
     ensure!(
         left.is_empty(),
         "после обновления конфигурация БД отличается от файла: {}",
