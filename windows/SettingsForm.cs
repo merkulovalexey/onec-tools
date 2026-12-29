@@ -143,8 +143,11 @@ sealed class SettingsForm : Form
 
     async Task CheckGitLab() => await Busy(check, "Проверяю доступ к GitLab…", async () =>
     {
-        var releases = await new GitLab(url.Text.Trim(), project.Text.Trim(), Typed(token) ?? settings.Token).Releases(closing.Token);
-        return releases.Count == 0 ? "Доступ есть, но релизов с архивом нет" : $"Доступ есть, релизов: {releases.Count}";
+        var gitlab = new GitLab(url.Text.Trim(), project.Text.Trim(), Typed(token)?.Trim() ?? settings.Token);
+        var releases = await gitlab.Releases(closing.Token);
+        if (releases.Count == 0) return "Доступ есть, но релизов с архивом нет";
+        await gitlab.CheckDownload(releases[0], closing.Token);
+        return $"Доступ есть, файлы доступны, релизов: {releases.Count}";
     });
 
     async Task Busy(Button b, string text, Func<Task<string>> work)

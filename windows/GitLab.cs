@@ -45,15 +45,24 @@ public sealed class GitLab
         return all.Where(r => r.Archive != null).ToList();
     }
 
+    /// <summary>Файл релиза GitLab отдаёт по другим правам, чем список: проверяет их, не скачивая архив.</summary>
+    public Task CheckDownload(Release r, CancellationToken stop) => Get(ArchiveUrl(r), null, null, stop);
+
     /// <summary>Скачивает архив релиза и возвращает файлы конфигураций, сверенные с SHA-256 из сведений о сборке.</summary>
     public async Task<List<string>> Download(Release r, string dir, IProgress<int> percent, CancellationToken stop)
+    {
+        var url = ArchiveUrl(r);
+        var zip = Path.Combine(dir, "release.zip");
+        using (var f = File.Create(zip)) await Get(url, f, percent, stop);
+        return await Task.Run(() => Unpack(zip, dir));
+    }
+
+    Uri ArchiveUrl(Release r)
     {
         var url = new Uri(r.Archive!.url);
         if (url.Scheme != root.Scheme || url.Authority != root.Authority)
             throw new UserError($"Архив релиза лежит не в GitLab, а на {url.Host}. Скачайте его сами и выберите файлы с диска.");
-        var zip = Path.Combine(dir, "release.zip");
-        using (var f = File.Create(zip)) await Get(url, f, percent, stop);
-        return await Task.Run(() => Unpack(zip, dir));
+        return url;
     }
 
     /// <summary>Имена из архива в пути не попадают: они могут быть искажены или вести за пределы каталога.</summary>
@@ -96,8 +105,9 @@ public sealed class GitLab
         catch (InvalidDataException) { throw new UserError("Архив релиза повреждён"); }
     }
 
-    /// <summary>Токен уходит только на адрес из настроек: при переадресации в хранилище файлов он не нужен.</summary>
-    async Task Get(Uri url, Stream to, IProgress<int>? percent, CancellationToken stop)
+    /// <summary>Токен уходит только на адрес из настроек: при переадресации в хранилище файлов он не нужен.
+    /// Без `to` проверяется только ответ сервера.</summary>
+    async Task Get(Uri url, Stream? to, IProgress<int>? percent, CancellationToken stop)
     {
         for (var hop = 0; hop < 5; hop++)
         {
@@ -117,6 +127,7 @@ public sealed class GitLab
                     url = next;
                     continue;
                 }
+                if (to == null) { q.Abort(); return; }
                 using var from = a.GetResponseStream();
                 var buffer = new byte[1 << 16];
                 long done = 0;
@@ -132,12 +143,17 @@ public sealed class GitLab
             catch (WebException e)
             {
                 stop.ThrowIfCancellationRequested();
-                throw new UserError((e.Response as HttpWebResponse)?.StatusCode switch
+                var code = (e.Response as HttpWebResponse)?.StatusCode;
+                if (code != null && url.Authority != root.Authority)
+                    throw new UserError($"Хранилище файлов GitLab ({url.Host}) ответило ошибкой {(int)code}");
+                throw new UserError(code switch
                 {
-                    HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "GitLab не принял токен: он неверный, истёк или без права read_api",
+                    HttpStatusCode.Unauthorized => "GitLab не принял токен: он неверный, истёк или отозван",
+                    HttpStatusCode.Forbidden => "GitLab узнал токен, но не разрешил доступ (403). Нужны право read_api и роль в проекте не ниже Reporter: "
+                        + "с ролью Guest список релизов виден, а файлы не скачиваются.",
                     HttpStatusCode.NotFound => "GitLab не нашёл проект или файл: проверьте путь проекта и доступ токена",
                     null => $"Нет связи с {url.Host}: {(e.InnerException ?? e).Message}",
-                    var code => $"GitLab ответил ошибкой {(int)code}",
+                    _ => $"GitLab ответил ошибкой {(int)code}",
                 });
             }
         }
