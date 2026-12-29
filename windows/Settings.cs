@@ -27,6 +27,9 @@ public sealed class Settings
     /// <summary>Расширения, с которых сняли галочку: `сервер\база|имя`.</summary>
     public List<string> Skipped { get; set; } = new();
 
+    /// <summary>Искать новые версии программы при запуске.</summary>
+    public bool CheckUpdates { get; set; }
+
     [ScriptIgnore]
     public string Password { get => Decrypt(PasswordData); set => PasswordData = Encrypt(value); }
     [ScriptIgnore]

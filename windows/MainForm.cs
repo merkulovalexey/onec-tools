@@ -34,6 +34,8 @@ sealed class MainForm : Form
     readonly ProgressBar bar = new() { Width = 160, Visible = false, Anchor = AnchorStyles.Right };
     readonly Label status = new() { AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     readonly TextBox log = new() { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Visible = false, BackColor = SystemColors.Window };
+    readonly LinkLabel about = new() { AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(3, 6, 3, 6) };
+    Updater.Setup? newer;
     readonly Button setup, refresh, open, check, update, resolve, cancel;
 
     public MainForm()
@@ -50,6 +52,8 @@ sealed class MainForm : Form
         resolve.Visible = false;
         cancel = Ui.Button("Отмена", (_, _) => running?.Cancel());
         cancel.Enabled = false;
+        about.LinkClicked += (_, _) => OpenAbout();
+        ShowNewer(null);
         release.SelectedIndexChanged += (_, _) => Forget();
 
         var top = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4 };
@@ -60,6 +64,7 @@ sealed class MainForm : Form
         top.Controls.Add(Ui.Label("База:"), 0, 0);
         top.Controls.Add(target, 1, 0);
         top.Controls.Add(setup, 2, 0);
+        top.Controls.Add(about, 3, 0);
         top.Controls.Add(Ui.Label("Релиз:"), 0, 1);
         top.Controls.Add(release, 1, 1);
         top.Controls.Add(refresh, 2, 1);
@@ -131,8 +136,34 @@ sealed class MainForm : Form
             return;
         }
         ShowTarget();
+        if (settings.CheckUpdates) _ = FindNewer();
         if (!settings.BaseReady) await OpenSettings();
         else await Open();
+    }
+
+    /// <summary>Проверка при запуске не мешает работе: без связи с GitHub она молчит, причину покажет «О программе».</summary>
+    async Task FindNewer()
+    {
+        try
+        {
+            var found = await Updater.Find(default);
+            if (!IsDisposed) ShowNewer(found);
+        }
+        catch (Exception e) when (e is UserError or IOException or ArgumentException or InvalidOperationException) { }
+    }
+
+    void ShowNewer(Updater.Setup? found)
+    {
+        newer = found;
+        about.Text = found == null ? "О программе" : $"Доступна версия {found.Version}";
+    }
+
+    void OpenAbout()
+    {
+        using var f = new AboutForm(settings, newer);
+        var started = f.ShowDialog(this) == DialogResult.OK;
+        if (f.Found != null) ShowNewer(f.Found);
+        if (started) Close();
     }
 
     async Task Open()
@@ -321,7 +352,7 @@ sealed class MainForm : Form
     async Task Busy(string text, Func<CancellationToken, Task> work)
     {
         if (running != null) return;
-        var controls = new Control[] { setup, refresh, open, check, release, resolve, items };
+        var controls = new Control[] { setup, about, refresh, open, check, release, resolve, items };
         foreach (var c in controls) c.Enabled = false;
         update.Enabled = false;
         cancel.Enabled = !updating;

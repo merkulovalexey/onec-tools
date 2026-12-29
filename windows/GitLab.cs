@@ -105,58 +105,13 @@ public sealed class GitLab
         catch (InvalidDataException) { throw new UserError("Архив релиза повреждён"); }
     }
 
-    /// <summary>Токен уходит только на адрес из настроек: при переадресации в хранилище файлов он не нужен.
-    /// Без `to` проверяется только ответ сервера.</summary>
-    async Task Get(Uri url, Stream? to, IProgress<int>? percent, CancellationToken stop)
-    {
-        for (var hop = 0; hop < 5; hop++)
+    Task Get(Uri url, Stream? to, IProgress<int>? percent, CancellationToken stop) =>
+        Http.Get(url, root, "GitLab", token, code => code switch
         {
-            var q = WebRequest.CreateHttp(url);
-            q.AllowAutoRedirect = false;
-            q.UserAgent = "v8tool-ui";
-            q.Timeout = q.ReadWriteTimeout = 60_000;
-            if (url.Authority == root.Authority && url.Scheme == root.Scheme) q.Headers["PRIVATE-TOKEN"] = token;
-            using var _ = stop.Register(q.Abort);
-            try
-            {
-                using var a = (HttpWebResponse)await q.GetResponseAsync();
-                if ((int)a.StatusCode is >= 300 and < 400)
-                {
-                    var next = new Uri(url, a.Headers["Location"]);
-                    if (next.Scheme != "https" && !next.IsLoopback) throw new UserError("GitLab переадресовал на незащищённый адрес " + next.Host);
-                    url = next;
-                    continue;
-                }
-                if (to == null) { q.Abort(); return; }
-                using var from = a.GetResponseStream();
-                var buffer = new byte[1 << 16];
-                long done = 0;
-                for (int n; (n = await from.ReadAsync(buffer, 0, buffer.Length, stop)) > 0;)
-                {
-                    to.Write(buffer, 0, n);
-                    done += n;
-                    if (a.ContentLength > 0) percent?.Report((int)(done * 100 / a.ContentLength));
-                }
-                if (a.ContentLength > 0 && done != a.ContentLength) throw new UserError("Файл скачан не полностью, повторите");
-                return;
-            }
-            catch (WebException e)
-            {
-                stop.ThrowIfCancellationRequested();
-                var code = (e.Response as HttpWebResponse)?.StatusCode;
-                if (code != null && url.Authority != root.Authority)
-                    throw new UserError($"Хранилище файлов GitLab ({url.Host}) ответило ошибкой {(int)code}");
-                throw new UserError(code switch
-                {
-                    HttpStatusCode.Unauthorized => "GitLab не принял токен: он неверный, истёк или отозван",
-                    HttpStatusCode.Forbidden => "GitLab узнал токен, но не разрешил доступ (403). Нужны право read_api и роль в проекте не ниже Reporter: "
-                        + "с ролью Guest список релизов виден, а файлы не скачиваются.",
-                    HttpStatusCode.NotFound => "GitLab не нашёл проект или файл: проверьте путь проекта и доступ токена",
-                    null => $"Нет связи с {url.Host}: {(e.InnerException ?? e).Message}",
-                    _ => $"GitLab ответил ошибкой {(int)code}",
-                });
-            }
-        }
-        throw new UserError("GitLab слишком много раз переадресовал запрос");
-    }
+            HttpStatusCode.Unauthorized => "GitLab не принял токен: он неверный, истёк или отозван",
+            HttpStatusCode.Forbidden => "GitLab узнал токен, но не разрешил доступ (403). Нужны право read_api и роль в проекте не ниже Reporter: "
+                + "с ролью Guest список релизов виден, а файлы не скачиваются.",
+            HttpStatusCode.NotFound => "GitLab не нашёл проект или файл: проверьте путь проекта и доступ токена",
+            _ => null,
+        }, to, percent, stop);
 }

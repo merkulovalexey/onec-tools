@@ -38,10 +38,10 @@ public static class V8Tool
     /// <summary>Оболочка и v8tool выпускаются вместе; смешивать версии нельзя.</summary>
     public static async Task EnsureVersion()
     {
-        if (!File.Exists(Exe)) throw new UserError("Рядом с программой нет v8tool.exe. Распакуйте архив целиком.");
+        if (!File.Exists(Exe)) throw new UserError("Рядом с программой нет v8tool.exe. Установите программу заново или распакуйте архив целиком.");
         var own = typeof(V8Tool).Assembly.GetName().Version.ToString(3);
         var its = (await Run(new[] { "--version" }, null, default)).Out.Trim();
-        if (its != "v8tool " + own) throw new UserError($"Версии программ не совпадают: оболочка {own}, рядом лежит {its}. Распакуйте архив целиком.");
+        if (its != "v8tool " + own) throw new UserError($"Версии программ не совпадают: оболочка {own}, рядом лежит {its}. Установите программу заново или распакуйте архив целиком.");
     }
 
     public static async Task<List<BaseInfo>> Bases(Platform p, string server, CancellationToken stop)
@@ -184,7 +184,7 @@ public static class V8Tool
 
     static async Task<Result> Run(IEnumerable<string> args, string? password, CancellationToken stop, Action<string>? line = null)
     {
-        var info = new ProcessStartInfo(Exe, string.Join(" ", args.Select(Quote)))
+        var info = new ProcessStartInfo(Exe, Join(args))
         {
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -223,6 +223,8 @@ public static class V8Tool
         }
         catch (InvalidOperationException) { } // уже завершился
     }
+
+    public static string Join(IEnumerable<string> args) => string.Join(" ", args.Select(Quote));
 
     /// <summary>Правила разбора командной строки Windows: косые черты перед кавычкой удваиваются.</summary>
     static string Quote(string arg)
