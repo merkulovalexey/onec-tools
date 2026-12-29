@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 use v8tool::cffile::{map, CfFile, BOM};
 use v8tool::compare::compare;
+use v8tool::config::Config;
 use v8tool::meta::{with_text, Model, Module, ORPHANS};
 use v8tool::platform::{Engine, Failure};
 use v8tool::rac::{bases, TempRas};
@@ -157,6 +158,11 @@ enum Cmd {
         /// База проверена: вернуть запреты сеансов и разрешить новые обновления
         #[arg(long)]
         resolved: bool,
+    },
+    /// Проверить файл настроек и показать его в JSON
+    Config {
+        #[arg(long, default_value = "v8tool.yml")]
+        config: PathBuf,
     },
     /// Перечислить базы кластера серверов 1С. Пароль администратора кластера — в V8TOOL_CLUSTER_PASSWORD
     Bases {
@@ -308,6 +314,10 @@ fn run(cmd: Cmd) -> Result<u8> {
         }
         Cmd::Status { at, follow: true, .. } => return deploy::join(&at.config, &at.target),
         Cmd::Status { at, json, resolved, .. } => return deploy::status(&at.config, &at.target, json, resolved),
+        Cmd::Config { config } => {
+            println!("{}", Config::json(&config)?);
+            true
+        }
         Cmd::Bases {
             rac,
             agent,

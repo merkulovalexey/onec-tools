@@ -456,3 +456,16 @@ fn dynamic_update_leaves_sessions_alone() {
     assert!(code == 2 && out.contains("динамически") && l.0.holds("a.cfe"), "{out}");
     assert_eq!(l.0.log().matches("/LoadCfg").count(), before);
 }
+
+#[test]
+fn settings_are_shown_as_written() {
+    let l = Lab::new("config", SERVER);
+    let (code, out) = l.run(&["config", "--config", &l.path("v8tool.yml")]);
+    assert_eq!(code, 0, "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let target = v["targets"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(target["files"][0], "Тест");
+    assert!(target.get("timeout_minutes").is_none(), "значений по умолчанию в файле нет: {out}");
+    fs::write(l.path("v8tool.yml"), "targets: { a: { files: [x] } }").unwrap();
+    assert_eq!(l.run(&["config", "--config", &l.path("v8tool.yml")]).0, 2);
+}

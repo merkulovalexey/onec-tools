@@ -159,6 +159,13 @@ impl Config {
         Ok(c)
     }
 
+    /// Проверенные настройки в JSON: только то, что записано в файле, без значений по умолчанию.
+    pub fn json(path: &Path) -> Result<String> {
+        Config::load(path)?;
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(path)?)?;
+        Ok(serde_json::to_string_pretty(&v)?)
+    }
+
     pub fn target(&self, name: &str) -> Result<&Target> {
         self.targets.get(name).with_context(|| {
             let known: Vec<_> = self.targets.keys().map(String::as_str).collect();

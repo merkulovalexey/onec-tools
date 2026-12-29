@@ -53,7 +53,7 @@ sealed class SettingsForm : Form
         runnerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         runnerGrid.ColumnStyles.Add(new ColumnStyle());
         runnerGrid.Controls.Add(Ui.Label("Чтобы базу обновлял GitLab, без этого окна"), 0, 0);
-        runnerGrid.Controls.Add(Ui.Button("Настроить раннер…", (_, _) => SetUpRunner()), 1, 0);
+        runnerGrid.Controls.Add(Ui.Button("Настройки раннера…", (_, _) => SetUpRunner()), 1, 0);
 
         var ok = Ui.Button("Сохранить", (_, _) => Save());
         var cancel = Ui.Button("Отмена", (_, _) => Close());

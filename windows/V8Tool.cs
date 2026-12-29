@@ -53,6 +53,10 @@ public static class V8Tool
     public static async Task<FileInfo> Info(string file, CancellationToken stop) =>
         Read<FileInfo>(await Run(new[] { "info", file, "--json" }, null, stop), 0);
 
+    /// <summary>Проверенные настройки из файла: словари, массивы и простые значения.</summary>
+    public static async Task<Dictionary<string, object>> Config(string path) =>
+        Read<Dictionary<string, object>>(await Run(new[] { "config", "--config", path }, null, default), 0);
+
     /// <summary>Состояние последнего обновления базы с этой машины.</summary>
     public sealed class State
     {
@@ -93,6 +97,10 @@ public static class V8Tool
         c.Plan = Read<Plan>(await Run(args, s.Password, stop), 0, 3, 4);
         return c;
     }
+
+    /// <summary>План по готовому файлу настроек.</summary>
+    public static async Task<Plan> PlanBy(string config, string target, IEnumerable<string> files, string password) =>
+        Read<Plan>(await Run(new[] { "plan", "--config", config, "--target", target, "--json" }.Concat(files), password, default), 0, 3, 4);
 
     /// <summary>Обновляет базу выбранными расширениями и возвращает код v8tool. Идёт в отдельном процессе: закрытие окна его не прерывает.</summary>
     public static async Task<int> Deploy(Settings s, Checked c, IEnumerable<Item> items, Way way, Action<string> line)
@@ -213,7 +221,7 @@ public static class V8Tool
     }
 
     /// <summary>Вместе с v8tool останавливает запущенный им Конфигуратор. Только для команд, которые не меняют базу.</summary>
-    static void KillTree(Process p)
+    public static void KillTree(Process p)
     {
         try
         {

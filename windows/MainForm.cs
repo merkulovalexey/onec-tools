@@ -179,7 +179,6 @@ sealed class MainForm : Form
     async Task OpenSettings()
     {
         bool runner;
-        var names = plan?.Names.ToList() ?? new List<string>(); // имена расширений известны только после проверки
         using (var f = new SettingsForm(settings))
         {
             if (f.ShowDialog(this) != DialogResult.OK) return;
@@ -187,18 +186,52 @@ sealed class MainForm : Form
         }
         ShowTarget();
         Forget();
-        if (runner) await SetUpRunner(names);
         await Open();
+        if (runner) await SetUpRunner();
     }
 
-    async Task SetUpRunner(List<string> names) => await Busy("Настройка раннера открыта в отдельном окне", async stop =>
+    async Task SetUpRunner() => await Busy("Готовлю настройки раннера…", async stop =>
     {
-        // Каталог состояния сменится, и незаконченное обновление потерялось бы из виду.
-        if (await V8Tool.Status(settings, stop) is { } last && (last.running || last.needs_human))
-            throw new UserError("Обновление базы идёт или прервано. Настроить раннер можно, когда оно закончится и база будет проверена.");
-        cancel.Enabled = false;
-        await Task.Run(() => Runner.Open(settings, names));
+        string blocked = "", unknown = "";
+        if (!Runner.StateShared)
+        {
+            // Каталог состояния сменится, и незаконченное обновление потерялось бы из виду.
+            try
+            {
+                if (await V8Tool.Status(settings, stop) is { } last && (last.running || last.needs_human))
+                    blocked = "Обновление базы идёт или прервано. Сохранить настройки можно, когда оно закончится и база будет проверена.";
+            }
+            catch (UserError e) { blocked = "Не удалось узнать, закончено ли прошлое обновление базы: " + e.Message; }
+        }
+        var names = new List<string>();
+        IReadOnlyList<string> files = new string[0];
+        var work = V8Tool.NewDir();
+        try
+        {
+            try
+            {
+                files = await Files(work, stop);
+                foreach (var f in files) names.Add((await V8Tool.Info(f, stop)).name);
+            }
+            catch (Exception e) when (e is UserError or IOException) { unknown = e.Message; }
+            cancel.Enabled = false;
+            bar.Style = ProgressBarStyle.Marquee;
+            status.Text = "Настройки раннера открыты в отдельном окне";
+            var saved = await Task.Run(() => Runner.Open(settings, names, files, unknown, blocked));
+            status.Text = saved ? "Настройки раннера сохранены" : "";
+        }
+        finally { V8Tool.Delete(work); }
     });
+
+    /// <summary>Файлы выбранного релиза, скачанные в work, или файлы с диска.</summary>
+    async Task<IReadOnlyList<string>> Files(string work, CancellationToken stop)
+    {
+        if (release.SelectedItem is not GitLab.Release chosen) return local ?? throw new UserError("Релиз не выбран.");
+        status.Text = "Скачиваю релиз…";
+        bar.Style = ProgressBarStyle.Continuous;
+        return await new GitLab(settings.GitLabUrl, settings.Project, settings.Token)
+            .Download(chosen, work, new Progress<int>(p => bar.Value = Math.Min(p, 100)), stop);
+    }
 
     async Task LoadReleases()
     {
@@ -231,8 +264,7 @@ sealed class MainForm : Form
     async Task Check()
     {
         if (!settings.BaseReady) { await OpenSettings(); return; }
-        var chosen = release.SelectedItem as GitLab.Release;
-        if (chosen == null && local == null)
+        if (release.SelectedItem is not GitLab.Release && local == null)
         {
             Ui.Error(this, new UserError("Выберите релиз или файлы с диска."));
             return;
@@ -243,14 +275,7 @@ sealed class MainForm : Form
             var work = V8Tool.NewDir();
             try
             {
-                IReadOnlyList<string> files = local!;
-                if (chosen != null)
-                {
-                    status.Text = "Скачиваю релиз…";
-                    bar.Style = ProgressBarStyle.Continuous;
-                    files = await new GitLab(settings.GitLabUrl, settings.Project, settings.Token)
-                        .Download(chosen, work, new Progress<int>(p => bar.Value = Math.Min(p, 100)), stop);
-                }
+                var files = await Files(work, stop);
                 bar.Style = ProgressBarStyle.Marquee;
                 status.Text = "Сравниваю с базой. Сама база не меняется";
                 plan = await V8Tool.MakePlan(settings, files, work, stop);
