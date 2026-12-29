@@ -123,6 +123,14 @@ fn version_number_alone_is_not_structural() {
 }
 
 #[test]
+fn properties_of_an_extension_are_not_structural() {
+    let b = Base::new("designer-properties", Some("a.cfe"));
+    b.edit(ROOT, "\"\",\"1.2.3\"", "\"Поставщик\",\"1.2.4\"");
+    let (code, out) = b.designer("secret", &[]);
+    assert!(code == Some(0) && out.contains("~ Configuration") && b.holds("b.cfe"), "{out}");
+}
+
+#[test]
 fn designer_wrong_password_and_hang() {
     let b = Base::new("designer-auth", Some("a.cfe"));
     let (code, out) = b.designer("", &[]);

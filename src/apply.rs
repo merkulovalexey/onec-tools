@@ -113,11 +113,13 @@ const NO_TABLES: &[&str] = &[
 /// Отличия, которые могут изменить структуру БД. Точно это знает только платформа, поэтому
 /// в сомнительных случаях отличие попадает в список.
 fn structural(old: &CfFile, new: &CfFile, changes: &Changes) -> Result<Vec<String>> {
-    let same_but_version = same_but_version(old, new)?;
+    // Свойства расширения таблиц не создают: их дают только объекты, а они перечислены отдельно.
+    // У основной конфигурации от свойств (например, режима совместимости) зависит и структура БД.
+    let harmless = new.is_extension() || same_but_version(old, new)?;
     let safe = |label: &str| {
         let mut parts = label.split('/');
         label.ends_with(".bsl")
-            || (label == "Configuration" && same_but_version)
+            || (label == "Configuration" && harmless)
             || parts.next().is_some_and(|d| NO_TABLES.contains(&d))
             || parts.nth(1).is_some_and(|d| matches!(d, "Forms" | "Templates" | "Commands"))
     };
