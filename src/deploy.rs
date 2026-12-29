@@ -92,6 +92,9 @@ fn code(items: &[Report], restructure: Restructure) -> u8 {
     }
 }
 
+/// Сколько ждать блокировку, прежде чем считать базу занятой.
+const BRIEF: Duration = Duration::from_secs(1);
+
 pub fn plan(config: &Path, name: &str, files: &[PathBuf], out: Option<&Path>, json: bool) -> Result<u8> {
     let config = Config::load(config)?;
     let target = config.target(name)?;
@@ -99,7 +102,7 @@ pub fn plan(config: &Path, name: &str, files: &[PathBuf], out: Option<&Path>, js
     let base = target.name();
     let slot = Slot::open(&base)?;
     let _lock = slot
-        .try_lock()?
+        .lock(BRIEF)?
         .with_context(|| format!("база {base} занята другой командой v8tool"))?;
     let work = slot.dir.join("plan");
     if work.exists() {
@@ -157,15 +160,19 @@ pub fn deploy(r: Request) -> Result<u8> {
     let key = hex(&Sha256::digest(format!("{hashes:?} {} {}", r.approve, r.no_backup)));
 
     let slot = Slot::open(&base)?;
-    let Some(lock) = slot.try_lock()? else {
-        return match slot.state()? {
-            Some(s) if s.job == key && s.code.is_none() => {
-                println!("Это обновление уже идёт, присоединяюсь");
-                follow(&slot, &s.id)
-            }
+    let mut lock = slot.try_lock()?;
+    if lock.is_none() {
+        if let Some(s) = slot.state()?.filter(|s| s.job == key && s.code.is_none()) {
+            println!("Это обновление уже идёт, присоединяюсь");
+            return follow(&slot, &s.id);
+        }
+        lock = slot.lock(BRIEF)?;
+    }
+    let Some(lock) = lock else {
+        match slot.state()? {
             Some(s) if s.code.is_none() => bail!("базу {base} уже обновляет другое задание ({})", s.id),
             _ => bail!("база {base} занята другой командой v8tool"),
-        };
+        }
     };
     if let Some(s) = slot.state()?.filter(State::needs_human) {
         return Err(Failure {
@@ -450,22 +457,14 @@ pub fn worker(dir: &Path, id: &str) -> Result<u8> {
         started: now(),
         ..State::default()
     };
-    // Блокировку на мгновение могла взять команда, которая проверяет состояние.
-    let start = Instant::now();
-    let _lock = loop {
-        if let Some(l) = slot.try_lock()? {
-            break l;
-        }
-        if start.elapsed() > Duration::from_secs(5) {
-            println!("Ошибка: базу занял другой запуск v8tool");
-            slot.save_run(&State {
-                code: Some(2),
-                finished: Some(now()),
-                ..state
-            })?;
-            return Ok(2);
-        }
-        sleep(Duration::from_millis(100));
+    let Some(_lock) = slot.lock(Duration::from_secs(5))? else {
+        println!("Ошибка: базу занял другой запуск v8tool");
+        slot.save_run(&State {
+            code: Some(2),
+            finished: Some(now()),
+            ..state
+        })?;
+        return Ok(2);
     };
     let mut w = Worker { slot, state };
     let result = w.run(&job, &run);
@@ -499,7 +498,7 @@ pub fn status(config: &Path, name: &str, json: bool, resolved: bool) -> Result<u
     let config = Config::load(config)?;
     let target = config.target(name)?;
     let slot = Slot::open(&target.name())?;
-    let lock = slot.try_lock()?;
+    let lock = slot.lock(Duration::from_millis(300))?;
     let Some(mut s) = slot.state()? else {
         if json {
             println!("null");

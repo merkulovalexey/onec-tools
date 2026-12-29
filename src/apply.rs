@@ -124,12 +124,15 @@ fn structural(old: &CfFile, new: &CfFile, changes: &Changes) -> Result<Vec<Strin
     Ok(changes.keys().filter(|l| !safe(l)).cloned().collect())
 }
 
-/// Свойства самой конфигурации отличаются только номером версии.
+/// Свойства самой конфигурации отличаются только номером версии и списком объектов. Добавленные
+/// и удалённые объекты в `changes` перечислены отдельно, там и видно, есть ли у них таблицы.
 fn same_but_version(old: &CfFile, new: &CfFile) -> Result<bool> {
+    let (was, now) = (old.index(), new.index());
     let read = |cf: &CfFile| -> Result<(Option<String>, Vec<String>)> {
         let m = Model::build(cf)?;
         let own = cf.main.entries.iter().filter(|e| m.label(&e.name) == "Configuration");
-        let texts = own.map(|e| Ok(String::from_utf8_lossy(&plain(&e.data)?.0).into_owned()));
+        let common = |id: &str| was.contains_key(id) == now.contains_key(id);
+        let texts = own.map(|e| Ok(filter_lists(&String::from_utf8_lossy(&plain(&e.data)?.0), common)));
         let texts = texts.collect::<Result<_>>()?;
         Ok((m.config_version, texts))
     };
@@ -138,6 +141,30 @@ fn same_but_version(old: &CfFile, new: &CfFile) -> Result<bool> {
     };
     let (v1, v2) = (format!("\"{v1}\""), format!("\"{v2}\""));
     Ok(a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.replace(&v1, &v2) == *b))
+}
+
+/// Оставляет в списках объектов `{<класс>,<количество>,<объект>,…}` только те, для которых `keep` истинно.
+fn filter_lists(s: &str, keep: impl Fn(&str) -> bool) -> String {
+    let (mut out, mut copied) = (String::with_capacity(s.len()), 0);
+    for p in scan::braces(s) {
+        let Some(len) = s[p + 1..].find(['{', '}', '"']) else { break };
+        let end = p + 1 + len;
+        let mut items = s[p + 1..end].split(',').map(str::trim);
+        let (Some(class), Some(count)) = (items.next(), items.next()) else {
+            continue;
+        };
+        let ids: Vec<&str> = items.collect();
+        let list = scan::is_guid(class) && count.parse() == Ok(ids.len()) && ids.iter().all(|i| scan::is_guid(i));
+        if !list || !s[end..].starts_with('}') {
+            continue;
+        }
+        let kept: Vec<&str> = ids.into_iter().filter(|i| keep(i)).collect();
+        out.push_str(&s[copied..=p]);
+        out.push_str(&[&[class], &kept[..]].concat().join(","));
+        copied = end;
+    }
+    out.push_str(&s[copied..]);
+    out
 }
 
 /// Удалённые объекты с таблицами и удалённые реквизиты изменённых объектов. Сужение типа реквизита

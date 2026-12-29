@@ -46,14 +46,20 @@ pub fn text_module(t: &str) -> Vec<u8> {
 }
 
 pub fn extension() -> Vec<u8> {
+    extension_with("", None)
+}
+
+/// Расширение с дополнительным объектом: `lists` — списки объектов, `extra` — его GUID и имя.
+pub fn extension_with(lists: &str, extra: Option<(&str, &str)>) -> Vec<u8> {
+    let count = 2 + lists.matches('{').count();
     let root = format!(
-        "{BOM}{{2,{{{ROOT}}},1,{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{0,{{3,{{1,0,{CFG}}},\"Тест\",{{0}}}},\"\",\"1.2.3\"}},2,\
-         {{0fe48980-252d-11d6-a3c7-0050bae0a776,1,{MODULE}}},{{cf4abea6-37b2-11d4-940f-008048da11f9,1,{CATALOG}}}}}}}}}"
+        "{BOM}{{2,{{{ROOT}}},1,{{9cd510cd-abfc-11d4-9434-004095e12fc7,{{1,{{0,{{3,{{1,0,{CFG}}},\"Тест\",{{0}}}},\"\",\"1.2.3\"}},{count},\
+         {{0fe48980-252d-11d6-a3c7-0050bae0a776,1,{MODULE}}},{{cf4abea6-37b2-11d4-940f-008048da11f9,1,{CATALOG}}}{lists}}}}}}}"
     );
     let catalog = format!(
         "{BOM}{{1,{{0,0,{CATALOG}}},\"Товары\",{{{{1,0,{COMMAND}}},\"Печать\"}},{{fdf816d2-1ead-11d5-b975-0050bae0a95d,1,{FORM}}}}}"
     );
-    let parts = vec![
+    let mut parts = vec![
         (ROOT.to_string(), root.into_bytes()),
         (MODULE.to_string(), format!("{BOM}{{1,{{1,0,{MODULE}}},\"Общий\"}}").into_bytes()),
         (format!("{MODULE}.0"), text_module("Процедура А()\r\nКонецПроцедуры\r\n")),
@@ -69,6 +75,9 @@ pub fn extension() -> Vec<u8> {
             format!("{BOM}{{4,{{50,\"}}\"}},\"Сообщить(\"\"раз\"\");\",{{1}}}}").into_bytes(),
         ),
     ];
+    if let Some((id, name)) = extra {
+        parts.push((id.into(), format!("{BOM}{{1,{{1,0,{id}}},\"{name}\"}}").into_bytes()));
+    }
     let mut entries: Vec<_> = parts.into_iter().map(|(n, d)| entry(&n, deflate(&d).unwrap())).collect();
     let list: String = entries
         .iter()

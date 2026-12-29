@@ -1,4 +1,4 @@
-# Копия базы MS SQL для backup в v8tool.yml:
+﻿# Копия базы MS SQL для backup в v8tool.yml:
 #   backup: { command: "powershell -NoProfile -File mssql.ps1 -Server localhost -Database app_test -Dir D:\\backup" }
 # Вход — от имени пользователя Windows. Каталог должен быть доступен службе MS SQL.
 param(

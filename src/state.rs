@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 use std::{env, io, io::Write};
 
 /// Каталог одной базы: `lock` держит идущее обновление, `state.json` описывает последнее.
@@ -93,6 +95,18 @@ impl Slot {
         }
     }
 
+    /// Блокировку на мгновение берёт и команда, которая только проверяет состояние: такую ждём, а не отказываем.
+    pub fn lock(&self, wait: Duration) -> Result<Option<File>> {
+        let start = Instant::now();
+        loop {
+            let lock = self.try_lock()?;
+            if lock.is_some() || start.elapsed() >= wait {
+                return Ok(lock);
+            }
+            sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Состояние последнего запуска.
     pub fn state(&self) -> Result<Option<State>> {
         read(&self.dir.join("state.json"))
@@ -137,7 +151,7 @@ pub fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
         if fs::rename(&tmp, path).is_ok() {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        sleep(Duration::from_millis(20));
     }
     fs::rename(&tmp, path).with_context(|| path.display().to_string())
 }

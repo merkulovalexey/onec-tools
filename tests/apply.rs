@@ -1,7 +1,7 @@
 //! `apply` с подставной платформой: она хранит «базу» в двух файлах и повторяет коды выхода настоящей.
 mod common;
 use common::base::Base;
-use common::{CATALOG, COMMON_PATH, MODULE, ROOT};
+use common::{extension_with, CATALOG, COMMON_PATH, MODULE, ROOT};
 use std::fs;
 
 #[test]
@@ -167,6 +167,38 @@ fn objects_without_tables_are_not_structural_and_lost_fields_are_named() {
         "{out}"
     );
     b.edit(MODULE, "\"Общий\"", "\"Общий\",1");
-    let (_, out) = b.designer("secret", &["--dry-run", "--backup", "bak2"]);
-    assert!(!out.contains("  CommonModules"), "{out}");
+    fs::remove_dir_all(b.0 .0.join("bak")).unwrap();
+    let (code, out) = b.designer("secret", &["--dry-run"]);
+    assert!(
+        code == Some(0) && out.contains("~ CommonModules/Общий") && !out.contains("  CommonModules"),
+        "{out}"
+    );
+}
+
+#[test]
+fn new_object_is_judged_by_its_own_kind() {
+    const NEW: &str = "88888888-8888-8888-8888-888888888888";
+    let b = Base::new("designer-new-object", Some("a.cfe"));
+    let put = |class: &str| {
+        let list = format!(",{{{class},1,{NEW}}}");
+        // Пустой список этого класса есть и в старой версии, как в файлах платформы.
+        let old = extension_with(&format!(",{{{class},0}}"), None);
+        for f in ["a.cfe", "ib/main.cfe", "ib/db.cfe"] {
+            fs::write(b.0 .0.join(f), &old).unwrap();
+        }
+        fs::write(b.0 .0.join("b.cfe"), extension_with(&list, Some((NEW, "Новый")))).unwrap();
+    };
+    put("061d872a-5787-460e-95ac-ed74ea3a3e84"); // документ: у него есть таблица
+    let (code, out) = b.designer("secret", &[]);
+    assert!(
+        code == Some(4) && out.contains("  Documents/Новый") && !out.contains("  Configuration"),
+        "{out}"
+    );
+    put("bf845118-327b-4682-b5c6-285d2a0eb296"); // обработка: таблиц нет
+    fs::remove_dir_all(b.0 .0.join("bak")).unwrap();
+    let (code, out) = b.designer("secret", &[]);
+    assert!(
+        code == Some(0) && out.contains("+ DataProcessors/Новый") && b.holds("b.cfe"),
+        "{out}"
+    );
 }

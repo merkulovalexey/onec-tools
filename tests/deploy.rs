@@ -315,3 +315,21 @@ fn build_writes_manifest_and_cleans_up() {
     assert!(names.into_iter().all(|n| !n.starts_with(".v8tool")));
     assert_eq!(l.run(&["build", "--src", "src", "--out", "out.cf"]).0, 2);
 }
+
+#[test]
+fn status_at_the_same_moment_does_not_break_other_commands() {
+    let l = Lab::file("deploy-brief-lock", "");
+    assert_eq!(l.plan().0, 3);
+    let slot = fs::read_dir(l.path("state")).unwrap().next().unwrap().unwrap().path();
+    let lock = fs::File::options().write(true).open(slot.join("lock")).unwrap();
+    for plan in [true, false] {
+        lock.lock().unwrap();
+        let (code, out) = std::thread::scope(|s| {
+            let command = s.spawn(|| if plan { l.plan() } else { l.deploy(&[]) });
+            sleep(Duration::from_millis(400));
+            lock.unlock().unwrap();
+            command.join().unwrap()
+        });
+        assert_eq!(code, if plan { 3 } else { 0 }, "{out}");
+    }
+}
