@@ -178,12 +178,27 @@ sealed class MainForm : Form
 
     async Task OpenSettings()
     {
+        bool runner;
+        var names = plan?.Names.ToList() ?? new List<string>(); // имена расширений известны только после проверки
         using (var f = new SettingsForm(settings))
+        {
             if (f.ShowDialog(this) != DialogResult.OK) return;
+            runner = f.Runner;
+        }
         ShowTarget();
         Forget();
+        if (runner) await SetUpRunner(names);
         await Open();
     }
+
+    async Task SetUpRunner(List<string> names) => await Busy("Настройка раннера открыта в отдельном окне", async stop =>
+    {
+        // Каталог состояния сменится, и незаконченное обновление потерялось бы из виду.
+        if (await V8Tool.Status(settings, stop) is { } last && (last.running || last.needs_human))
+            throw new UserError("Обновление базы идёт или прервано. Настроить раннер можно, когда оно закончится и база будет проверена.");
+        cancel.Enabled = false;
+        await Task.Run(() => Runner.Open(settings, names));
+    });
 
     async Task LoadReleases()
     {

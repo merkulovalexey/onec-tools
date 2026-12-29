@@ -128,7 +128,7 @@ sealed class UpdateForm : Form
     }
 
     /// <summary>`\папка` и `C:папка` зависят от текущего диска и каталога, поэтому не подходят.</summary>
-    static bool FullPath(string p) =>
+    internal static bool FullPath(string p) =>
         p.IndexOfAny(Path.GetInvalidPathChars()) < 0 && (p.StartsWith(@"\\") || (p.Length > 2 && p[1] == ':' && p[2] == '\\'));
 
     void Browse()
@@ -156,7 +156,7 @@ sealed class UpdateForm : Form
 
     static RadioButton Option(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(3, 8, 3, 0) };
 
-    static Label Note(string text)
+    internal static Label Note(string text)
     {
         var l = Ui.Label(text);
         l.ForeColor = SystemColors.GrayText;

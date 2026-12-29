@@ -25,10 +25,13 @@ sealed class SettingsForm : Form
     readonly Button find, check;
     readonly CancellationTokenSource closing = new();
 
+    /// <summary>Настройки сохранены, и нужно открыть настройку раннера.</summary>
+    public bool Runner { get; private set; }
+
     public SettingsForm(Settings s)
     {
         settings = s;
-        Ui.Setup(this, "Настройки", new Size(560, 440));
+        Ui.Setup(this, "Настройки", new Size(560, 480));
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
@@ -46,6 +49,12 @@ sealed class SettingsForm : Form
         Row(gitGrid, "Проект:", project);
         Row(gitGrid, "Токен:", token, check);
 
+        var runnerGrid = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2 };
+        runnerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        runnerGrid.ColumnStyles.Add(new ColumnStyle());
+        runnerGrid.Controls.Add(Ui.Label("Чтобы базу обновлял GitLab, без этого окна"), 0, 0);
+        runnerGrid.Controls.Add(Ui.Button("Настроить раннер…", (_, _) => SetUpRunner()), 1, 0);
+
         var ok = Ui.Button("Сохранить", (_, _) => Save());
         var cancel = Ui.Button("Отмена", (_, _) => Close());
         CancelButton = cancel;
@@ -56,11 +65,13 @@ sealed class SettingsForm : Form
         buttons.Controls.Add(ok, 1, 0);
         buttons.Controls.Add(cancel, 2, 0);
 
-        var all = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), RowCount = 4 };
+        var all = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(10), RowCount = 5 };
         all.Controls.Add(Group("База", baseGrid));
         all.Controls.Add(Group("Релизы GitLab", gitGrid));
+        all.Controls.Add(Group("Автоматическое обновление", runnerGrid));
         all.Controls.Add(new Panel { Height = 1 });
         all.Controls.Add(buttons);
+        all.RowStyles.Add(new RowStyle());
         all.RowStyles.Add(new RowStyle());
         all.RowStyles.Add(new RowStyle());
         all.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -162,6 +173,17 @@ sealed class SettingsForm : Form
             Ui.Error(this, e);
         }
         finally { if (!IsDisposed) b.Enabled = true; }
+    }
+
+    void SetUpRunner()
+    {
+        if (server.Text.Trim() == "" || platform.SelectedItem == null || infobase.Text.Trim() == "")
+        {
+            status.Text = "Сначала укажите сервер, платформу и базу";
+            return;
+        }
+        Runner = true;
+        Save();
     }
 
     void Save()

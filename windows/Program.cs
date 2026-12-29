@@ -19,6 +19,13 @@ static class Program
             Updater.Install(int.Parse(args[1]), args[2], args[3], args[4]);
             return;
         }
+        if (args.Length == 2 && args[0] == "--runner")
+        {
+            using var f = new RunnerForm(Runner.Request.Decode(args[1]));
+            Application.Run(f);
+            Environment.ExitCode = f.DialogResult == DialogResult.OK ? 0 : 1;
+            return;
+        }
         if (args.Length == 2 && args[0] == "--cleanup") _ = Updater.Cleanup(args[1]);
         Application.Run(new MainForm());
     }
